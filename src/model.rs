@@ -1,0 +1,91 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EnvironmentStatus {
+    #[default]
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+    Error,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DevelopmentEnvironment {
+    pub branch_name: String,
+    pub worktree_path: PathBuf,
+    pub is_primary_worktree: bool,
+    pub status: EnvironmentStatus,
+    pub virtual_drive_letter: char,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct ApplicationProfile {
+    pub name: String,
+    pub executable_path: PathBuf,
+    pub arguments: String,
+    pub working_directory: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct BuildProfile {
+    pub command: String,
+    pub arguments: String,
+    pub working_directory: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub repository_path: PathBuf,
+    pub worktrees_root: PathBuf,
+    pub virtual_drive_letter: char,
+    pub default_base_branch: String,
+    pub git_executable: PathBuf,
+    pub applications: Vec<ApplicationProfile>,
+    pub build: BuildProfile,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            repository_path: PathBuf::new(),
+            worktrees_root: PathBuf::new(),
+            virtual_drive_letter: 'R',
+            default_base_branch: "master".to_owned(),
+            git_executable: PathBuf::from("git.exe"),
+            applications: Vec::new(),
+            build: BuildProfile::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GitBranch {
+    pub name: String,
+    pub reference_name: String,
+    pub is_current: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GitWorktree {
+    pub path: PathBuf,
+    pub head: String,
+    pub branch_reference: Option<String>,
+    pub is_bare: bool,
+    pub is_detached: bool,
+    pub is_locked: bool,
+    pub lock_reason: Option<String>,
+    pub prunable_reason: Option<String>,
+}
+
+impl GitWorktree {
+    pub fn branch_name(&self) -> Option<&str> {
+        self.branch_reference
+            .as_deref()
+            .and_then(|value| value.strip_prefix("refs/heads/"))
+    }
+}

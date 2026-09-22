@@ -6,3 +6,4 @@
 *.binlog
 .serena/
 artifacts/
+target/
