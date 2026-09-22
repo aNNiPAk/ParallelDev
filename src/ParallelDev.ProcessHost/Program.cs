@@ -1,3 +1,4 @@
+using ParallelDev;
 using ParallelDev.Windows.Native;
 
 if (args is not ["--request", var payload])
@@ -15,10 +16,7 @@ catch (Exception exception)
     Console.Error.WriteLine(exception);
     try
     {
-        var logDirectory = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "ParallelDev",
-            "Logs");
+        var logDirectory = RuntimePaths.ExecutableDirectory;
         Directory.CreateDirectory(logDirectory);
         await File.AppendAllTextAsync(
             Path.Combine(logDirectory, "ProcessHost-errors.log"),

@@ -42,3 +42,5 @@ dotnet publish src\ParallelDev.App\ParallelDev.App.csproj -p:PublishProfile=Sing
 ```
 
 The resulting `ParallelDev.App.exe` contains the managed runtime, Windows App SDK native libraries, XAML resources, and the environment process-host entry point. Native files are extracted automatically to the standard .NET single-file cache when the program starts.
+
+Runtime logs are written directly beside the executable: daily `ParallelDev-YYYYMMDD.log` files, per-build `Build-*.log` files, and `ProcessHost-errors.log` when the standalone host reports a fatal error. The application directory therefore must be writable. Machine-specific settings remain in `%LocalAppData%\ParallelDev\settings.json`.

@@ -10,10 +10,7 @@ public sealed class SimpleFileLoggerProvider : ILoggerProvider
 
     public SimpleFileLoggerProvider(string? logDirectory = null)
     {
-        var directory = logDirectory ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "ParallelDev",
-            "Logs");
+        var directory = logDirectory ?? RuntimePaths.ExecutableDirectory;
         Directory.CreateDirectory(directory);
         var path = Path.Combine(directory, $"ParallelDev-{DateTimeOffset.Now:yyyyMMdd}.log");
         _writer = new StreamWriter(new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))

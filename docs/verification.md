@@ -60,7 +60,7 @@ The test passed with VS Code Insiders 1.108.0. It launches two real instances co
 
 ## UI smoke check
 
-The unpackaged self-contained WinUI executable is launched and observed for five seconds. A running process plus the `%LocalAppData%\ParallelDev\Logs` startup records prove bootstrap, dependency injection, settings loading, logging, and initial window creation complete without immediate failure.
+The unpackaged self-contained WinUI executable is launched and observed for five seconds. A running process plus the `ParallelDev-YYYYMMDD.log` record beside the executable prove bootstrap, dependency injection, settings loading, logging, and initial window creation complete without immediate failure.
 
 The current automation host does not expose native Windows windows through its Computer Use surface, so a screenshot-based interaction pass could not be performed. Dialog behavior remains covered by build-time XAML compilation and the underlying service/view-model integration checks rather than being reported as visually verified.
 

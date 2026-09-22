@@ -235,9 +235,7 @@ public sealed partial class MainViewModel : ObservableObject
             environment.BranchName,
             environment.WorktreePath);
         var outputPath = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "ParallelDev",
-            "Logs",
+            RuntimePaths.ExecutableDirectory,
             $"Build-{DateTimeOffset.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.log");
         CapturedProcess? captured = null;
         try
