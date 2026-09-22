@@ -170,11 +170,9 @@ unsafe extern "system" fn proc(
             } else if id == BRANCH_ID
                 && ((wparam >> 16) as u16) == EN_CHANGE as u16
                 && text(state.path).trim().is_empty()
+                && let Ok(path) = default_worktree_path(&state.worktrees_root, &text(state.branch))
             {
-                if let Ok(path) = default_worktree_path(&state.worktrees_root, &text(state.branch))
-                {
-                    set_text(state.path, &path.to_string_lossy());
-                }
+                set_text(state.path, &path.to_string_lossy());
             }
             0
         }
@@ -186,6 +184,7 @@ unsafe extern "system" fn proc(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn make(
     class: &str,
     value: &str,

@@ -1,46 +1,41 @@
 # ParallelDev
 
-ParallelDev manages parallel development environments for one Git repository. Each environment combines a Git worktree, a process-specific virtual drive, and the applications launched inside that device-map context.
+ParallelDev is a small native Windows application for running several Git worktrees in parallel. Each environment gets an isolated `R:\` that points to its own worktree, while the primary checkout and the user's current branch stay untouched.
 
-The first milestone is the native isolation proof of concept. Build and run its automated two-environment/child-process check:
+## Stack
 
-```powershell
-dotnet run --project src/ParallelDev.ProofOfConcept -- --self-test
-```
+- Rust 2024, target `x86_64-pc-windows-msvc`;
+- raw Win32 controls and native file/folder pickers through `windows-sys`;
+- `git.exe` (commands are compatible with Git 2.24);
+- `serde_json` settings in `%LOCALAPPDATA%\ParallelDev\settings.json`;
+- `CreateProcessWithLogonW`, DOS-device mappings, and Job Objects for isolated processes.
 
-Or launch an interactive process with the required command-line shape:
+There is no .NET runtime, Windows App SDK, WebView, Tokio, or libgit2 dependency. The main UI and the internal process host are modes of the same executable.
 
-```powershell
-ParallelDev.ProofOfConcept.exe R D:\Work\WT-A cmd.exe
-```
+## Build and test
 
-The verified implementation uses a separate logon-session DOS-device namespace rather than global `subst`, so simultaneous environments can map the same drive letter to different directories and child processes inherit the mapping. The native `ProcessDeviceMap` experiment and fallback decision are documented in [docs/device-map-findings.md](docs/device-map-findings.md).
-
-Application-specific behavior for Delphi, VS Code, Explorer, and shared external resources is documented in [docs/application-behavior.md](docs/application-behavior.md).
-
-When no editor profile has been saved, ParallelDev detects standard VS Code and then VS Code Insiders. Every launched VS Code environment receives a stable worktree-specific `--user-data-dir` so the editor cannot forward the request into a process belonging to another `R:` mapping.
-
-The repeatable compatibility and acceptance checks are listed in [docs/verification.md](docs/verification.md).
-
-The numbered implementation-to-requirement audit is in [docs/specification-compliance.md](docs/specification-compliance.md).
-
-The WinUI 3 application is an unpackaged, self-contained Windows App SDK app:
+On a Windows machine with the Rust MSVC toolchain and Visual Studio Build Tools/Windows SDK:
 
 ```powershell
-dotnet build ParallelDev.slnx
-src\ParallelDev.App\bin\Debug\net10.0-windows10.0.19041.0\win-x64\ParallelDev.App.exe
+cargo test --all-targets
+cargo build --release --target x86_64-pc-windows-msvc
+target\x86_64-pc-windows-msvc\release\parallel-dev.exe --self-test
 ```
 
-Repository path, worktrees root, and build working directory can be entered manually or selected with the native Windows folder picker in Settings. Git, Delphi, VS Code, Terminal, and Build executable/command fields likewise provide a native file picker.
+`--self-test` launches two concurrent isolated sessions and verifies that their root and child processes see different contents through the same `R:\` drive letter.
 
-## Single-file publish
+The release profile enables size optimization, LTO, one codegen unit, symbol stripping, and abort-on-panic. Distribution consists of one native executable:
 
-Create a self-contained x64 build distributed as one executable:
-
-```powershell
-dotnet publish src\ParallelDev.App\ParallelDev.App.csproj -p:PublishProfile=SingleFile --output artifacts\single-file
+```text
+artifacts\rust\ParallelDev.exe
 ```
 
-The resulting `ParallelDev.App.exe` contains the managed runtime, Windows App SDK native libraries, XAML resources, and the environment process-host entry point. Native files are extracted automatically to the standard .NET single-file cache when the program starts.
+## UI
 
-Runtime logs are written directly beside the executable: daily `ParallelDev-YYYYMMDD.log` files, per-build `Build-*.log` files, and `ProcessHost-errors.log` when the standalone host reports a fatal error. The application directory therefore must be writable. Machine-specific settings remain in `%LocalAppData%\ParallelDev\settings.json`.
+The main window lists the primary checkout and additional worktrees. It provides Quick Fix, existing-branch environment creation, refresh, settings, Delphi, VS Code, Terminal, Build, Explorer, Stop, and Remove actions.
+
+Settings uses native folder pickers for repository/worktree/build directories and native file pickers for Git, Delphi, VS Code, Terminal, and Build executables. VS Code is started with a worktree-specific `--user-data-dir`; Explorer intentionally opens the physical worktree path.
+
+Runtime logs are written directly beside the executable: daily `ParallelDev-YYYYMMDD.log` files and per-build `Build-*.log` files. The executable directory therefore must be writable.
+
+See [verification](docs/verification.md), [device-map findings](docs/device-map-findings.md), and [application behavior](docs/application-behavior.md) for implementation details.

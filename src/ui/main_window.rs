@@ -14,7 +14,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject};
+use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::{
+    ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+};
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -46,6 +53,16 @@ struct State {
 }
 
 pub fn run() -> AnyResult<()> {
+    // SAFETY: these process/thread initialization calls happen once before any UI is created.
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let controls = INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_STANDARD_CLASSES,
+        };
+        InitCommonControlsEx(&controls);
+        CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+    }
     unsafe { register() };
     let settings_path = settings::default_path()?;
     let loaded = settings::load(&settings_path).unwrap_or_default();
@@ -96,6 +113,8 @@ pub fn run() -> AnyResult<()> {
             DispatchMessageW(&message);
         }
     }
+    // SAFETY: balances the successful or S_FALSE apartment initialization on this thread.
+    unsafe { CoUninitialize() };
     Ok(())
 }
 
@@ -586,6 +605,7 @@ unsafe fn update_list(state: &State) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn control(
     class: &str,
     text: &str,

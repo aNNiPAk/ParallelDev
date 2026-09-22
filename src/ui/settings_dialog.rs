@@ -298,6 +298,7 @@ unsafe fn collect(state: &DialogState) -> Result<AppSettings, String> {
     Ok(settings)
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn control(
     class: &str,
     text: &str,

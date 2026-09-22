@@ -309,7 +309,7 @@ fn wait_for_control(
             "stopped"
         } else if let Some(value) = command.strip_prefix("stop ") {
             let timeout = Duration::from_millis(value.parse().unwrap_or(0));
-            if job.is_none_or(|job| job.request_close().unwrap_or(false) == false) {
+            if job.is_none_or(|job| !job.request_close().unwrap_or(false)) {
                 "processes-remain"
             } else if wait_until_stopped(process, job, timeout)? {
                 "stopped"
@@ -371,7 +371,7 @@ fn open_output(path: &Path) -> io::Result<OwnedHandle> {
         fs::create_dir_all(parent)?;
     }
     let path = wide(path);
-    let mut security = SECURITY_ATTRIBUTES {
+    let security = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: std::ptr::null_mut(),
         bInheritHandle: 1,
@@ -382,7 +382,7 @@ fn open_output(path: &Path) -> io::Result<OwnedHandle> {
             path.as_ptr(),
             FILE_APPEND_DATA,
             FILE_SHARE_READ,
-            &mut security,
+            &security,
             OPEN_ALWAYS,
             FILE_ATTRIBUTE_NORMAL,
             INVALID_HANDLE_VALUE,

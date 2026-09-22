@@ -1,9 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <RootNamespace>ParallelDev.Windows</RootNamespace>
-    <PlatformTarget>x64</PlatformTarget>
-  </PropertyGroup>
-  <ItemGroup>
-    <ProjectReference Include="../ParallelDev.Core/ParallelDev.Core.csproj" />
-  </ItemGroup>
-</Project>

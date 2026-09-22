@@ -97,10 +97,12 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("ParallelDev-Rust-Settings-{}", std::process::id()));
         let path = root.join("settings.json");
-        let mut expected = AppSettings::default();
-        expected.repository_path = PathBuf::from(r"D:\Work\Product");
-        expected.worktrees_root = PathBuf::from(r"D:\Work\Product.worktrees");
-        expected.default_base_branch = "main".to_owned();
+        let expected = AppSettings {
+            repository_path: PathBuf::from(r"D:\Work\Product"),
+            worktrees_root: PathBuf::from(r"D:\Work\Product.worktrees"),
+            default_base_branch: "main".to_owned(),
+            ..AppSettings::default()
+        };
         save(&path, &expected).unwrap();
         assert_eq!(load(&path).unwrap(), expected);
         fs::remove_dir_all(root).unwrap();
