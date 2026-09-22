@@ -1,697 +1,1006 @@
-use super::{create_dialog, settings_dialog};
 use crate::environment::{ControlledProcess, ProcessLauncher};
-use crate::git::{GitRunner, WorktreeService};
+use crate::git::{GitRunner, WorktreeService, default_worktree_path};
 use crate::logging;
 use crate::model::{
     AppSettings, ApplicationProfile, DevelopmentEnvironment, EnvironmentStatus, GitWorktree,
 };
 use crate::settings;
 use crate::win::{quote_argument, wide};
+use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke, Vec2};
+use rfd::FileDialog;
 use std::collections::HashMap;
 use std::error::Error;
-use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject};
-use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::{
-    ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
-};
-use windows_sys::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
-};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
-
-const CLASS: &str = "ParallelDevMainWindow";
-const LIST_ID: i32 = 1001;
-const STATUS_ID: i32 = 1002;
-const QUICK_FIX_ID: i32 = 1010;
-const ADD_ID: i32 = 1011;
-const SETTINGS_ID: i32 = 1012;
-const REFRESH_ID: i32 = 1013;
-const DELPHI_ID: i32 = 1020;
-const VSCODE_ID: i32 = 1021;
-const TERMINAL_ID: i32 = 1022;
-const BUILD_ID: i32 = 1023;
-const EXPLORER_ID: i32 = 1024;
-const STOP_ID: i32 = 1025;
-const REMOVE_ID: i32 = 1026;
-const SHOW_SETTINGS: u32 = WM_APP + 1;
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 type AnyResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
-struct State {
+const ACCENT: Color32 = Color32::from_rgb(100, 149, 237);
+const SUCCESS: Color32 = Color32::from_rgb(79, 201, 126);
+const WARNING: Color32 = Color32::from_rgb(242, 180, 65);
+const DANGER: Color32 = Color32::from_rgb(239, 100, 100);
+const CARD: Color32 = Color32::from_rgb(28, 32, 42);
+const CARD_SELECTED: Color32 = Color32::from_rgb(34, 43, 61);
+
+pub fn run() -> AnyResult<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("ParallelDev")
+            .with_inner_size([1120.0, 760.0])
+            .with_min_inner_size([900.0, 620.0]),
+        renderer: eframe::Renderer::Glow,
+        centered: true,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "ParallelDev",
+        options,
+        Box::new(|context| Ok(Box::new(ParallelDevApp::new(context)))),
+    )
+    .map_err(|error| error.to_string().into())
+}
+
+struct ParallelDevApp {
     settings_path: PathBuf,
     settings: AppSettings,
     worktrees: Vec<GitWorktree>,
     runtimes: HashMap<String, Vec<ControlledProcess>>,
-    list: HWND,
-    status: HWND,
+    selected: Option<usize>,
+    notice: Notice,
+    settings_form: Option<SettingsForm>,
+    create_form: Option<CreateForm>,
+    force_stop: Option<usize>,
+    last_build_log: Option<PathBuf>,
 }
 
-pub fn run() -> AnyResult<()> {
-    // SAFETY: these process/thread initialization calls happen once before any UI is created.
-    unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let controls = INITCOMMONCONTROLSEX {
-            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_STANDARD_CLASSES,
+#[derive(Default)]
+struct Notice {
+    text: String,
+    is_error: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CreateMode {
+    New,
+    Existing,
+}
+
+#[derive(Clone)]
+struct CreateForm {
+    title: &'static str,
+    mode: CreateMode,
+    lock_mode: bool,
+    branch: String,
+    base: String,
+    path: String,
+    path_auto: bool,
+    start_immediately: bool,
+    open_delphi: bool,
+}
+
+#[derive(Clone)]
+struct SettingsForm {
+    repository: String,
+    worktrees_root: String,
+    drive_letter: String,
+    base_branch: String,
+    git: String,
+    delphi: String,
+    delphi_arguments: String,
+    vscode: String,
+    terminal: String,
+    build_command: String,
+    build_arguments: String,
+    build_directory: String,
+}
+
+enum UiAction {
+    Select(usize),
+    Launch(usize, &'static str),
+    Build(usize),
+    Explorer(usize),
+    Stop(usize),
+    Remove(usize),
+}
+
+impl ParallelDevApp {
+    fn new(context: &eframe::CreationContext<'_>) -> Self {
+        configure_theme(&context.egui_ctx);
+        let settings_path =
+            settings::default_path().unwrap_or_else(|_| PathBuf::from("settings.json"));
+        let mut settings = settings::load(&settings_path).unwrap_or_default();
+        apply_runtime_defaults(&mut settings);
+        let needs_settings = settings.repository_path.as_os_str().is_empty();
+        let mut app = Self {
+            settings_path,
+            settings,
+            worktrees: Vec::new(),
+            runtimes: HashMap::new(),
+            selected: None,
+            notice: Notice::default(),
+            settings_form: None,
+            create_form: None,
+            force_stop: None,
+            last_build_log: None,
         };
-        InitCommonControlsEx(&controls);
-        CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
-    }
-    unsafe { register() };
-    let settings_path = settings::default_path()?;
-    let mut loaded = settings::load(&settings_path).unwrap_or_default();
-    apply_runtime_defaults(&mut loaded);
-    let needs_settings = loaded.repository_path.as_os_str().is_empty();
-    let state = Box::new(State {
-        settings_path,
-        settings: loaded,
-        worktrees: Vec::new(),
-        runtimes: HashMap::new(),
-        list: std::ptr::null_mut(),
-        status: std::ptr::null_mut(),
-    });
-    let state_pointer = Box::into_raw(state);
-    let class = wide(CLASS);
-    let title = wide("ParallelDev — Rust");
-    let window = unsafe {
-        CreateWindowExW(
-            0,
-            class.as_ptr(),
-            title.as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            1000,
-            650,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            GetModuleHandleW(std::ptr::null()),
-            state_pointer.cast(),
-        )
-    };
-    if window.is_null() {
-        unsafe { drop(Box::from_raw(state_pointer)) };
-        return Err(std::io::Error::last_os_error().into());
-    }
-    if needs_settings {
-        unsafe { PostMessageW(window, SHOW_SETTINGS, 0, 0) };
-    } else {
-        if let Err(error) = unsafe { refresh(window, &mut *state_pointer) } {
-            logging::write("Error", "Startup", error.to_string());
-            message_box(window, &error.to_string(), "ParallelDev", MB_ICONERROR);
+        if needs_settings {
+            app.open_settings();
+            app.info("Choose a repository to get started");
+        } else if let Err(error) = app.refresh() {
+            app.error(error);
         }
+        app
     }
-    let mut message: MSG = unsafe { zeroed() };
-    while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {
-        unsafe {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-    }
-    // SAFETY: balances the successful or S_FALSE apartment initialization on this thread.
-    unsafe { CoUninitialize() };
-    Ok(())
-}
 
-unsafe fn register() {
-    let class = wide(CLASS);
-    let descriptor = WNDCLASSEXW {
-        cbSize: size_of::<WNDCLASSEXW>() as u32,
-        style: CS_HREDRAW | CS_VREDRAW,
-        lpfnWndProc: Some(proc),
-        hInstance: unsafe { GetModuleHandleW(std::ptr::null()) },
-        hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) },
-        hIcon: unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) },
-        hbrBackground: (COLOR_WINDOW + 1) as _,
-        lpszClassName: class.as_ptr(),
-        ..unsafe { zeroed() }
-    };
-    unsafe { RegisterClassExW(&descriptor) };
-}
-
-unsafe extern "system" fn proc(
-    window: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if message == WM_NCCREATE {
-        let create = lparam as *const CREATESTRUCTW;
-        unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, (*create).lpCreateParams as isize) };
-    }
-    let pointer = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) as *mut State };
-    match message {
-        WM_CREATE if !pointer.is_null() => {
-            unsafe { create_controls(window, &mut *pointer) };
-            0
+    fn refresh(&mut self) -> AnyResult<()> {
+        self.clean_runtimes();
+        if self.settings.repository_path.as_os_str().is_empty() {
+            self.worktrees.clear();
+            return Ok(());
         }
-        WM_SIZE if !pointer.is_null() => {
-            unsafe { layout(window, &*pointer) };
-            0
+        let git = self.git();
+        let version = git.version()?;
+        let root = git.repository_root()?;
+        let branches = git.local_branches()?;
+        self.worktrees = git.worktrees()?;
+        if self.worktrees.is_empty() {
+            self.selected = None;
+        } else {
+            self.selected = Some(self.selected.unwrap_or(0).min(self.worktrees.len() - 1));
         }
-        SHOW_SETTINGS if !pointer.is_null() => {
-            unsafe { edit_settings(window, &mut *pointer) };
-            0
-        }
-        WM_COMMAND if !pointer.is_null() => {
-            let id = (wparam & 0xffff) as i32;
-            let state = unsafe { &mut *pointer };
-            unsafe { handle_command(window, state, id) };
-            0
-        }
-        WM_DESTROY => {
-            if !pointer.is_null() {
-                unsafe {
-                    SetWindowLongPtrW(window, GWLP_USERDATA, 0);
-                    drop(Box::from_raw(pointer));
-                }
-            }
-            unsafe { PostQuitMessage(0) };
-            0
-        }
-        _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
-    }
-}
-
-unsafe fn create_controls(window: HWND, state: &mut State) {
-    state.list = unsafe {
-        control(
-            "LISTBOX",
-            "",
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | LBS_NOTIFY as u32,
-            16,
-            64,
-            950,
-            430,
-            window,
-            LIST_ID,
-        )
-    };
-    state.status = unsafe {
-        control(
-            "STATIC",
-            "Ready",
-            WS_CHILD | WS_VISIBLE,
-            16,
-            540,
-            950,
-            24,
-            window,
-            STATUS_ID,
-        )
-    };
-    let buttons = [
-        ("Quick Fix", QUICK_FIX_ID),
-        ("+ Environment", ADD_ID),
-        ("Settings", SETTINGS_ID),
-        ("Refresh", REFRESH_ID),
-        ("Delphi", DELPHI_ID),
-        ("VS Code", VSCODE_ID),
-        ("Terminal", TERMINAL_ID),
-        ("Build", BUILD_ID),
-        ("Explorer", EXPLORER_ID),
-        ("Stop", STOP_ID),
-        ("Remove", REMOVE_ID),
-    ];
-    for (index, (text, id)) in buttons.iter().enumerate() {
-        let row = (index / 6) as i32;
-        let column = (index % 6) as i32;
-        unsafe {
-            control(
-                "BUTTON",
-                text,
-                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
-                16 + column * 155,
-                12 + row * 510,
-                140,
-                32,
-                window,
-                *id,
-            )
-        };
-    }
-}
-
-unsafe fn layout(window: HWND, state: &State) {
-    let mut area: RECT = unsafe { zeroed() };
-    unsafe { GetClientRect(window, &mut area) };
-    let width = area.right - area.left;
-    let height = area.bottom - area.top;
-    unsafe {
-        MoveWindow(state.list, 16, 58, width - 32, height - 150, 1);
-        MoveWindow(state.status, 16, height - 84, width - 32, 24, 1)
-    };
-    let second_y = height - 48;
-    for (index, id) in [
-        DELPHI_ID,
-        VSCODE_ID,
-        TERMINAL_ID,
-        BUILD_ID,
-        EXPLORER_ID,
-        STOP_ID,
-        REMOVE_ID,
-    ]
-    .iter()
-    .enumerate()
-    {
-        let handle = unsafe { GetDlgItem(window, *id) };
-        unsafe { MoveWindow(handle, 16 + index as i32 * 135, second_y, 124, 30, 1) };
-    }
-}
-
-unsafe fn handle_command(window: HWND, state: &mut State, id: i32) {
-    let result: AnyResult<()> = match id {
-        SETTINGS_ID => {
-            unsafe { edit_settings(window, state) };
-            Ok(())
-        }
-        REFRESH_ID => unsafe { refresh(window, state) },
-        QUICK_FIX_ID => create_environment(window, state, true),
-        ADD_ID => create_environment(window, state, false),
-        DELPHI_ID => launch_named(state, "Delphi", None),
-        VSCODE_ID => launch_named(state, "VS Code", None),
-        TERMINAL_ID => launch_terminal(state),
-        BUILD_ID => launch_build(state),
-        EXPLORER_ID => open_explorer(state),
-        STOP_ID => stop_selected(window, state),
-        REMOVE_ID => remove_selected(window, state),
-        _ => Ok(()),
-    };
-    if let Err(error) = result {
-        logging::write("Error", "UI", error.to_string());
-        message_box(window, &error.to_string(), "ParallelDev", MB_ICONERROR);
-    }
-    unsafe { update_list(state) };
-}
-
-unsafe fn edit_settings(window: HWND, state: &mut State) {
-    if let Some(updated) = settings_dialog::show(window, &state.settings) {
-        match settings::save(&state.settings_path, &updated) {
-            Ok(()) => {
-                state.settings = updated;
-                if let Err(error) = unsafe { refresh(window, state) } {
-                    message_box(window, &error.to_string(), "Settings", MB_ICONERROR);
-                }
-            }
-            Err(error) => message_box(
-                window,
-                &error.to_string(),
-                "Could not save settings",
-                MB_ICONERROR,
-            ),
-        }
-    }
-}
-
-unsafe fn refresh(_window: HWND, state: &mut State) -> AnyResult<()> {
-    clean_runtimes(state);
-    if state.settings.repository_path.as_os_str().is_empty() {
-        return Ok(());
-    }
-    let git = GitRunner::new(
-        &state.settings.git_executable,
-        &state.settings.repository_path,
-    );
-    let version = git.version()?;
-    let repository_root = git.repository_root()?;
-    let branches = git.local_branches()?;
-    state.worktrees = git.worktrees()?;
-    set_text(
-        state.status,
-        &format!(
-            "{version} — {} branch(es), {} worktree(s) — {} — logs: {}",
+        self.info(format!(
+            "{version}  ·  {} branches  ·  {} worktrees  ·  {}",
             branches.len(),
-            state.worktrees.len(),
-            repository_root.display(),
-            crate::logging::executable_directory()?.display()
-        ),
-    );
-    unsafe { update_list(state) };
-    Ok(())
-}
-
-fn create_environment(window: HWND, state: &mut State, is_new: bool) -> AnyResult<()> {
-    let Some(request) = create_dialog::show(window, &state.settings, is_new) else {
-        return Ok(());
-    };
-    let service = WorktreeService::new(GitRunner::new(
-        &state.settings.git_executable,
-        &state.settings.repository_path,
-    ));
-    if let Some(base) = request.base {
-        service.create_new(&request.branch, &base, &request.path)?;
-    } else {
-        service.create_existing(&request.branch, &request.path)?;
-    }
-    unsafe { refresh(window, state) }?;
-    if is_new
-        && let Some(index) = state
-            .worktrees
-            .iter()
-            .position(|worktree| same_path(&worktree.path, &request.path))
-    {
-        unsafe { SendMessageW(state.list, LB_SETCURSEL, index, 0) };
-        if state
-            .settings
-            .application("Delphi")
-            .is_some_and(|profile| !profile.executable_path.as_os_str().is_empty())
-        {
-            launch_named(state, "Delphi", None)?;
-        }
-    }
-    Ok(())
-}
-
-fn selected(state: &State) -> AnyResult<(usize, &GitWorktree)> {
-    let index = unsafe { SendMessageW(state.list, LB_GETCURSEL, 0, 0) } as i32;
-    if index < 0 {
-        return Err("Select an environment first".into());
-    }
-    let index = index as usize;
-    Ok((
-        index,
-        state
-            .worktrees
-            .get(index)
-            .ok_or("Selected environment no longer exists")?,
-    ))
-}
-
-fn environment(state: &State, worktree: &GitWorktree) -> DevelopmentEnvironment {
-    DevelopmentEnvironment {
-        branch_name: worktree.branch_name().unwrap_or("(detached)").to_owned(),
-        worktree_path: worktree.path.clone(),
-        is_primary_worktree: state
-            .worktrees
-            .first()
-            .is_some_and(|first| same_path(&first.path, &worktree.path)),
-        status: if state
-            .runtimes
-            .get(&key(&worktree.path))
-            .is_some_and(|items| !items.is_empty())
-        {
-            EnvironmentStatus::Running
-        } else {
-            EnvironmentStatus::Stopped
-        },
-        virtual_drive_letter: state.settings.virtual_drive_letter,
-    }
-}
-
-fn launch_named(state: &mut State, name: &str, output: Option<PathBuf>) -> AnyResult<()> {
-    let (_, worktree) = selected(state)?;
-    let environment = environment(state, worktree);
-    let mut profile = state
-        .settings
-        .application(name)
-        .cloned()
-        .ok_or_else(|| format!("Configure {name} executable in Settings"))?;
-    if profile.executable_path.as_os_str().is_empty() {
-        return Err(format!("Configure {name} executable in Settings").into());
-    }
-    if profile.working_directory.trim().is_empty() {
-        profile.working_directory = format!("{}:\\", state.settings.virtual_drive_letter);
-    }
-    if name.eq_ignore_ascii_case("VS Code") {
-        let local = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not defined")?;
-        let user_data = PathBuf::from(local)
-            .join("ParallelDev")
-            .join("VSCode")
-            .join(safe_directory_name(&environment.branch_name));
-        std::fs::create_dir_all(&user_data)?;
-        let target = if profile.arguments.trim().is_empty() {
-            format!("{}:\\", state.settings.virtual_drive_letter)
-        } else {
-            profile.arguments.clone()
-        };
-        profile.arguments = format!(
-            "--new-window --user-data-dir {} {}",
-            quote_argument(&user_data).to_string_lossy(),
-            target
-        );
-    }
-    let process = ProcessLauncher::current_executable()?.launch(&environment, &profile, output)?;
-    set_text(
-        state.status,
-        &format!("Started {name} as process host {}", process.process_id()),
-    );
-    state
-        .runtimes
-        .entry(key(&worktree.path))
-        .or_default()
-        .push(process);
-    Ok(())
-}
-
-fn launch_terminal(state: &mut State) -> AnyResult<()> {
-    if state.settings.application("Terminal").is_none() {
-        state.settings.set_application(ApplicationProfile {
-            name: "Terminal".into(),
-            executable_path: PathBuf::from("cmd.exe"),
-            arguments: String::new(),
-            working_directory: format!("{}:\\", state.settings.virtual_drive_letter),
-        });
-    }
-    launch_named(state, "Terminal", None)
-}
-
-fn launch_build(state: &mut State) -> AnyResult<()> {
-    if state.settings.build.command.trim().is_empty() {
-        return Err("Configure Build command in Settings".into());
-    }
-    let command = PathBuf::from(&state.settings.build.command);
-    let extension = command
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default();
-    let profile = if extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
-    {
-        ApplicationProfile {
-            name: "Build".into(),
-            executable_path: PathBuf::from("cmd.exe"),
-            arguments: format!(
-                "/d /s /c \"{} {}\"",
-                quote_argument(&command).to_string_lossy(),
-                state.settings.build.arguments
-            ),
-            working_directory: state.settings.build.working_directory.clone(),
-        }
-    } else {
-        ApplicationProfile {
-            name: "Build".into(),
-            executable_path: command,
-            arguments: state.settings.build.arguments.clone(),
-            working_directory: state.settings.build.working_directory.clone(),
-        }
-    };
-    let (_, worktree) = selected(state)?;
-    let environment = environment(state, worktree);
-    let log = crate::logging::build_log_path()?;
-    let process =
-        ProcessLauncher::current_executable()?.launch(&environment, &profile, Some(log.clone()))?;
-    state
-        .runtimes
-        .entry(key(&worktree.path))
-        .or_default()
-        .push(process);
-    set_text(state.status, &format!("Build started — {}", log.display()));
-    Ok(())
-}
-
-fn open_explorer(state: &State) -> AnyResult<()> {
-    let (_, worktree) = selected(state)?;
-    let verb = wide("open");
-    let file = wide("explorer.exe");
-    let arguments = wide(quote_argument(&worktree.path));
-    let result = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            file.as_ptr(),
-            arguments.as_ptr(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        )
-    } as isize;
-    if result <= 32 {
-        Err(format!("Explorer failed ({result})").into())
-    } else {
+            self.worktrees.len(),
+            root.display()
+        ));
         Ok(())
     }
-}
 
-fn stop_selected(window: HWND, state: &mut State) -> AnyResult<()> {
-    let (_, worktree) = selected(state)?;
-    let runtime_key = key(&worktree.path);
-    let Some(processes) = state.runtimes.get(&runtime_key) else {
-        return Ok(());
-    };
-    let mut remains = false;
-    for process in processes {
-        if !process.request_stop(Duration::from_secs(3))? {
-            remains = true;
-        }
+    fn git(&self) -> GitRunner {
+        GitRunner::new(
+            &self.settings.git_executable,
+            &self.settings.repository_path,
+        )
     }
-    if remains {
-        let text = wide("Some applications are still running. Force stop them?");
-        let title = wide("ParallelDev");
-        if unsafe {
-            MessageBoxW(
-                window,
-                text.as_ptr(),
-                title.as_ptr(),
-                MB_YESNO | MB_ICONWARNING,
-            )
-        } == IDYES
-        {
+
+    fn open_settings(&mut self) {
+        self.settings_form = Some(SettingsForm::from_settings(&self.settings));
+    }
+
+    fn open_create(&mut self, quick_fix: bool) {
+        self.create_form = Some(CreateForm {
+            title: if quick_fix {
+                "Quick Fix"
+            } else {
+                "Create environment"
+            },
+            mode: if quick_fix {
+                CreateMode::New
+            } else {
+                CreateMode::Existing
+            },
+            lock_mode: quick_fix,
+            branch: if quick_fix {
+                "fix/".to_owned()
+            } else {
+                String::new()
+            },
+            base: self.settings.default_base_branch.clone(),
+            path: String::new(),
+            path_auto: true,
+            start_immediately: quick_fix,
+            open_delphi: quick_fix,
+        });
+    }
+
+    fn create_environment(&mut self, form: CreateForm) -> AnyResult<()> {
+        let branch = form.branch.trim();
+        if branch.is_empty() || branch == "fix/" {
+            return Err("Branch is required".into());
+        }
+        let path = if form.path.trim().is_empty() {
+            default_worktree_path(&self.settings.worktrees_root, branch)?
+        } else {
+            PathBuf::from(form.path.trim())
+        };
+        let service = WorktreeService::new(self.git());
+        match form.mode {
+            CreateMode::New => service.create_new(branch, form.base.trim(), &path)?,
+            CreateMode::Existing => service.create_existing(branch, &path)?,
+        };
+        self.refresh()?;
+        let index = self
+            .worktrees
+            .iter()
+            .position(|worktree| same_path(&worktree.path, &path));
+        self.selected = index;
+        if form.start_immediately {
+            let profile = if form.open_delphi
+                && self
+                    .settings
+                    .application("Delphi")
+                    .is_some_and(|profile| !profile.executable_path.as_os_str().is_empty())
+            {
+                "Delphi"
+            } else {
+                "Terminal"
+            };
+            if let Some(index) = index {
+                self.launch_named(index, profile, None)?;
+            }
+        }
+        self.info(format!("Environment {branch} created"));
+        Ok(())
+    }
+
+    fn save_settings(&mut self, form: SettingsForm) -> AnyResult<()> {
+        let updated = form.into_settings(self.settings.clone())?;
+        settings::save(&self.settings_path, &updated)?;
+        self.settings = updated;
+        apply_runtime_defaults(&mut self.settings);
+        self.refresh()?;
+        self.info("Settings saved");
+        Ok(())
+    }
+
+    fn environment(&self, index: usize) -> AnyResult<DevelopmentEnvironment> {
+        let worktree = self
+            .worktrees
+            .get(index)
+            .ok_or("Environment no longer exists")?;
+        Ok(DevelopmentEnvironment {
+            branch_name: worktree.branch_name().unwrap_or("(detached)").to_owned(),
+            worktree_path: worktree.path.clone(),
+            is_primary_worktree: index == 0,
+            status: if self.is_running(worktree) {
+                EnvironmentStatus::Running
+            } else {
+                EnvironmentStatus::Stopped
+            },
+            virtual_drive_letter: self.settings.virtual_drive_letter,
+        })
+    }
+
+    fn launch_named(&mut self, index: usize, name: &str, output: Option<PathBuf>) -> AnyResult<()> {
+        let environment = self.environment(index)?;
+        let mut profile = self
+            .settings
+            .application(name)
+            .cloned()
+            .ok_or_else(|| format!("Configure {name} executable in Settings"))?;
+        if profile.executable_path.as_os_str().is_empty() {
+            return Err(format!("Configure {name} executable in Settings").into());
+        }
+        if profile.working_directory.trim().is_empty() {
+            profile.working_directory = format!("{}:\\", self.settings.virtual_drive_letter);
+        }
+        if name.eq_ignore_ascii_case("VS Code") {
+            prepare_vs_code_profile(&mut profile, &environment)?;
+        }
+        let path_key = key(&environment.worktree_path);
+        let process =
+            ProcessLauncher::current_executable()?.launch(&environment, &profile, output)?;
+        let process_id = process.process_id();
+        self.runtimes.entry(path_key).or_default().push(process);
+        self.info(format!("Started {name} in process host {process_id}"));
+        Ok(())
+    }
+
+    fn launch_build(&mut self, index: usize) -> AnyResult<()> {
+        if self.settings.build.command.trim().is_empty() {
+            return Err("Configure Build command in Settings".into());
+        }
+        let command = PathBuf::from(&self.settings.build.command);
+        let extension = command
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        let profile =
+            if extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat") {
+                ApplicationProfile {
+                    name: "Build".into(),
+                    executable_path: PathBuf::from("cmd.exe"),
+                    arguments: format!(
+                        "/d /s /c \"{} {}\"",
+                        quote_argument(&command).to_string_lossy(),
+                        self.settings.build.arguments
+                    ),
+                    working_directory: self.settings.build.working_directory.clone(),
+                }
+            } else {
+                ApplicationProfile {
+                    name: "Build".into(),
+                    executable_path: command,
+                    arguments: self.settings.build.arguments.clone(),
+                    working_directory: self.settings.build.working_directory.clone(),
+                }
+            };
+        let environment = self.environment(index)?;
+        let log = logging::build_log_path()?;
+        let process = ProcessLauncher::current_executable()?.launch(
+            &environment,
+            &profile,
+            Some(log.clone()),
+        )?;
+        self.runtimes
+            .entry(key(&environment.worktree_path))
+            .or_default()
+            .push(process);
+        self.last_build_log = Some(log.clone());
+        self.info(format!("Build started · {}", log.display()));
+        Ok(())
+    }
+
+    fn open_explorer(&mut self, index: usize) -> AnyResult<()> {
+        let worktree = self
+            .worktrees
+            .get(index)
+            .ok_or("Environment no longer exists")?;
+        shell_open(&worktree.path)
+    }
+
+    fn request_stop(&mut self, index: usize) -> AnyResult<()> {
+        let worktree = self
+            .worktrees
+            .get(index)
+            .ok_or("Environment no longer exists")?;
+        let runtime_key = key(&worktree.path);
+        let Some(processes) = self.runtimes.get(&runtime_key) else {
+            self.info("Environment is already stopped");
+            return Ok(());
+        };
+        let mut remains = false;
+        for process in processes {
+            remains |= !process.request_stop(Duration::from_secs(3))?;
+        }
+        if remains {
+            self.force_stop = Some(index);
+        } else {
+            self.clean_runtimes();
+            self.info("Environment stopped");
+        }
+        Ok(())
+    }
+
+    fn force_stop(&mut self, index: usize) -> AnyResult<()> {
+        let worktree = self
+            .worktrees
+            .get(index)
+            .ok_or("Environment no longer exists")?;
+        if let Some(processes) = self.runtimes.get(&key(&worktree.path)) {
             for process in processes {
                 process.force_stop()?;
             }
         }
+        self.clean_runtimes();
+        self.info("Environment force-stopped");
+        Ok(())
     }
-    clean_runtimes(state);
-    Ok(())
-}
 
-fn remove_selected(window: HWND, state: &mut State) -> AnyResult<()> {
-    let (index, worktree) = selected(state)?;
-    if index == 0 {
-        return Err("The primary worktree cannot be removed".into());
-    }
-    if state
-        .runtimes
-        .get(&key(&worktree.path))
-        .is_some_and(|items| !items.is_empty())
-    {
-        return Err("Stop the environment before removing it".into());
-    }
-    let git = GitRunner::new(
-        &state.settings.git_executable,
-        &state.settings.repository_path,
-    );
-    if git.has_changes(&worktree.path)? {
-        message_box(
-            window,
-            "This worktree has modified or untracked files. It was not removed.",
-            "ParallelDev",
-            MB_ICONWARNING,
-        );
-        return Ok(());
-    }
-    WorktreeService::new(git).remove(&worktree.path)?;
-    unsafe { refresh(window, state) }
-}
-
-fn clean_runtimes(state: &mut State) {
-    for items in state.runtimes.values_mut() {
-        items.retain(|process| !process.has_exited().unwrap_or(true));
-    }
-    state.runtimes.retain(|_, items| !items.is_empty());
-}
-
-unsafe fn update_list(state: &State) {
-    unsafe { SendMessageW(state.list, LB_RESETCONTENT, 0, 0) };
-    for (index, worktree) in state.worktrees.iter().enumerate() {
-        let running = state
-            .runtimes
-            .get(&key(&worktree.path))
-            .is_some_and(|items| !items.is_empty());
-        let branch = worktree.branch_name().unwrap_or("(detached)");
-        let kind = if index == 0 { "Primary" } else { "Worktree" };
-        let status = if running {
-            "● Running"
-        } else {
-            "○ Stopped"
-        };
-        let text = wide(format!(
-            "{branch}    [{kind}]    {status}    {}:\\ → {}",
-            state.settings.virtual_drive_letter,
-            worktree.path.display()
+    fn remove(&mut self, index: usize) -> AnyResult<()> {
+        if index == 0 {
+            return Err("The primary worktree cannot be removed".into());
+        }
+        let worktree = self
+            .worktrees
+            .get(index)
+            .ok_or("Environment no longer exists")?;
+        if self.is_running(worktree) {
+            return Err("Stop the environment before removing it".into());
+        }
+        let path = worktree.path.clone();
+        let git = self.git();
+        if git.has_changes(&path)? {
+            return Err("This worktree has modified or untracked files and was not removed".into());
+        }
+        WorktreeService::new(git).remove(&path)?;
+        self.refresh()?;
+        self.info(format!(
+            "Removed worktree {}. The branch was kept.",
+            path.display()
         ));
-        unsafe { SendMessageW(state.list, LB_ADDSTRING, 0, text.as_ptr() as isize) };
+        Ok(())
     }
-    if !state.worktrees.is_empty() {
-        unsafe { SendMessageW(state.list, LB_SETCURSEL, 0, 0) };
+
+    fn clean_runtimes(&mut self) {
+        for processes in self.runtimes.values_mut() {
+            processes.retain(|process| !process.has_exited().unwrap_or(true));
+        }
+        self.runtimes.retain(|_, processes| !processes.is_empty());
+    }
+
+    fn is_running(&self, worktree: &GitWorktree) -> bool {
+        self.runtimes
+            .get(&key(&worktree.path))
+            .is_some_and(|items| !items.is_empty())
+    }
+
+    fn info(&mut self, text: impl Into<String>) {
+        self.notice = Notice {
+            text: text.into(),
+            is_error: false,
+        };
+    }
+
+    fn error(&mut self, error: impl std::fmt::Display) {
+        let text = error.to_string();
+        logging::write("Error", "UI", &text);
+        self.notice = Notice {
+            text,
+            is_error: true,
+        };
+    }
+
+    fn handle_action(&mut self, action: UiAction) {
+        let result = match action {
+            UiAction::Select(index) => {
+                self.selected = Some(index);
+                Ok(())
+            }
+            UiAction::Launch(index, name) => self.launch_named(index, name, None),
+            UiAction::Build(index) => self.launch_build(index),
+            UiAction::Explorer(index) => self.open_explorer(index),
+            UiAction::Stop(index) => self.request_stop(index),
+            UiAction::Remove(index) => self.remove(index),
+        };
+        if let Err(error) = result {
+            self.error(error);
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("ParallelDev")
+                        .size(25.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                let repository = if self.settings.repository_path.as_os_str().is_empty() {
+                    "Repository is not configured".to_owned()
+                } else {
+                    self.settings.repository_path.display().to_string()
+                };
+                ui.label(RichText::new(repository).color(Color32::from_gray(150)));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("⚙  Settings").clicked() {
+                    self.open_settings();
+                }
+                if ui.button("↻  Refresh").clicked()
+                    && let Err(error) = self.refresh()
+                {
+                    self.error(error);
+                }
+                if ui.add(egui::Button::new("＋ Environment")).clicked() {
+                    self.open_create(false);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("⚡ Quick Fix").color(Color32::WHITE))
+                            .fill(ACCENT),
+                    )
+                    .clicked()
+                {
+                    self.open_create(true);
+                }
+            });
+        });
+    }
+
+    fn environments(&mut self, ui: &mut egui::Ui) {
+        if self.worktrees.is_empty() {
+            egui::Frame::group(ui.style()).inner_margin(24).show(ui, |ui| {
+                ui.heading("No repository loaded");
+                ui.label("Open Settings and select the primary Git repository and worktrees directory.");
+                if ui.button("Open Settings").clicked() { self.open_settings(); }
+            });
+            return;
+        }
+        let mut action = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (index, worktree) in self.worktrees.iter().enumerate() {
+                    if let Some(next) = environment_card(
+                        ui,
+                        index,
+                        worktree,
+                        index == 0,
+                        self.selected == Some(index),
+                        self.is_running(worktree),
+                        self.settings.virtual_drive_letter,
+                    ) {
+                        action = Some(next);
+                    }
+                    ui.add_space(10.0);
+                }
+            });
+        if let Some(action) = action {
+            self.handle_action(action);
+        }
+    }
+
+    fn footer(&mut self, ui: &mut egui::Ui) {
+        let color = if self.notice.is_error {
+            DANGER
+        } else {
+            Color32::from_gray(155)
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("●").color(color));
+            ui.label(RichText::new(&self.notice.text).color(color));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(path) = &self.last_build_log
+                    && ui.small_button("Open build log").clicked()
+                    && let Err(error) = shell_open(path)
+                {
+                    self.error(error);
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "Logs: {}",
+                        logging::executable_directory()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default()
+                    ))
+                    .color(Color32::from_gray(110)),
+                );
+            });
+        });
+    }
+
+    fn settings_window(&mut self, context: &egui::Context) {
+        let Some(mut form) = self.settings_form.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        let mut cancel = false;
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(760.0)
+            .max_height(680.0)
+            .show(context, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.heading("Repository");
+                    folder_field(ui, "Repository path", &mut form.repository);
+                    folder_field(ui, "Worktrees root", &mut form.worktrees_root);
+                    ui.horizontal(|ui| {
+                        ui.label("Virtual drive");
+                        ui.add_sized(
+                            [50.0, 24.0],
+                            egui::TextEdit::singleline(&mut form.drive_letter).char_limit(1),
+                        );
+                        ui.label("Default base branch");
+                        ui.text_edit_singleline(&mut form.base_branch);
+                    });
+                    file_field(ui, "Git executable", &mut form.git);
+                    ui.separator();
+                    ui.heading("Applications");
+                    file_field(ui, "Delphi executable", &mut form.delphi);
+                    text_field(ui, "Delphi arguments", &mut form.delphi_arguments);
+                    file_field(ui, "VS Code / Insiders", &mut form.vscode);
+                    file_field(ui, "Terminal executable", &mut form.terminal);
+                    ui.separator();
+                    ui.heading("Build");
+                    file_field(ui, "Build command", &mut form.build_command);
+                    text_field(ui, "Build arguments", &mut form.build_arguments);
+                    folder_field(ui, "Working directory", &mut form.build_directory);
+                });
+                ui.separator();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(egui::Button::new("Save").fill(ACCENT)).clicked() {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                    ui.label(
+                        RichText::new(format!("Stored in {}", self.settings_path.display()))
+                            .small()
+                            .color(Color32::from_gray(120)),
+                    );
+                });
+            });
+        if cancel {
+            open = false;
+        }
+        if save {
+            let retry_form = form.clone();
+            match self.save_settings(form) {
+                Ok(()) => {}
+                Err(error) => {
+                    self.error(error);
+                    self.settings_form = Some(retry_form);
+                }
+            }
+        } else if open {
+            self.settings_form = Some(form);
+        }
+    }
+
+    fn create_window(&mut self, context: &egui::Context) {
+        let Some(mut form) = self.create_form.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut create = false;
+        let mut cancel = false;
+        egui::Window::new(form.title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(600.0)
+            .show(context, |ui| {
+                if !form.lock_mode {
+                    ui.horizontal(|ui| {
+                        ui.label("Mode");
+                        ui.selectable_value(
+                            &mut form.mode,
+                            CreateMode::Existing,
+                            "Existing branch",
+                        );
+                        ui.selectable_value(&mut form.mode, CreateMode::New, "New branch");
+                    });
+                }
+                let before = form.branch.clone();
+                text_field(ui, "Branch", &mut form.branch);
+                if before != form.branch && form.path_auto {
+                    form.path = default_worktree_path(&self.settings.worktrees_root, &form.branch)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                }
+                if form.mode == CreateMode::New {
+                    text_field(ui, "Base branch", &mut form.base);
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Worktree");
+                    let changed = ui
+                        .add_sized([390.0, 24.0], egui::TextEdit::singleline(&mut form.path))
+                        .changed();
+                    if changed {
+                        form.path_auto = false;
+                    }
+                    if ui.button("Browse…").clicked()
+                        && let Some(path) = pick_folder(&form.path)
+                    {
+                        form.path = path.display().to_string();
+                        form.path_auto = false;
+                    }
+                });
+                ui.checkbox(&mut form.start_immediately, "Start immediately");
+                ui.add_enabled_ui(form.start_immediately, |ui| {
+                    ui.checkbox(&mut form.open_delphi, "Open Delphi");
+                });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(egui::Button::new("Create").fill(ACCENT)).clicked() {
+                        create = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if cancel {
+            open = false;
+        }
+        if create {
+            let retry_form = form.clone();
+            if let Err(error) = self.create_environment(form) {
+                self.error(error);
+                self.create_form = Some(retry_form);
+            }
+        } else if open {
+            self.create_form = Some(form);
+        }
+    }
+
+    fn force_stop_window(&mut self, context: &egui::Context) {
+        let Some(index) = self.force_stop else { return };
+        let mut open = true;
+        egui::Window::new("Applications are still running")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(context, |ui| {
+                ui.label("Some applications did not close gracefully. Unsaved work may be lost.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        self.force_stop = None;
+                    }
+                    if ui
+                        .add(egui::Button::new("Force stop").fill(DANGER))
+                        .clicked()
+                    {
+                        self.force_stop = None;
+                        if let Err(error) = self.force_stop(index) {
+                            self.error(error);
+                        }
+                    }
+                });
+            });
+        if !open {
+            self.force_stop = None;
+        }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-unsafe fn control(
-    class: &str,
-    text: &str,
-    style: u32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    parent: HWND,
-    id: i32,
-) -> HWND {
-    let class = wide(class);
-    let text = wide(text);
-    let result = unsafe {
-        CreateWindowExW(
-            0,
-            class.as_ptr(),
-            text.as_ptr(),
-            style,
-            x,
-            y,
-            w,
-            h,
-            parent,
-            id as _,
-            GetModuleHandleW(std::ptr::null()),
-            std::ptr::null(),
-        )
-    };
-    unsafe {
-        SendMessageW(
-            result,
-            WM_SETFONT,
-            GetStockObject(DEFAULT_GUI_FONT) as usize,
-            1,
-        )
-    };
-    result
-}
-fn set_text(window: HWND, text: &str) {
-    let text = wide(text);
-    unsafe { SetWindowTextW(window, text.as_ptr()) };
-}
-fn message_box(owner: HWND, text: &str, title: &str, flags: MESSAGEBOX_STYLE) {
-    let text = wide(text);
-    let title = wide(title);
-    unsafe { MessageBoxW(owner, text.as_ptr(), title.as_ptr(), flags) };
-}
-fn key(path: &Path) -> String {
-    path.to_string_lossy().to_lowercase()
-}
-fn same_path(left: &Path, right: &Path) -> bool {
-    key(left) == key(right)
+impl eframe::App for ParallelDevApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.clean_runtimes();
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+        self.top_bar(ui);
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(8.0);
+        self.environments(ui);
+        ui.separator();
+        self.footer(ui);
+        let context = ui.ctx().clone();
+        self.settings_window(&context);
+        self.create_window(&context);
+        self.force_stop_window(&context);
+    }
 }
 
-fn safe_directory_name(value: &str) -> String {
-    let value: String = value
-        .chars()
-        .map(|character| match character {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '-',
-            _ => character,
-        })
-        .collect();
-    let value = value.trim_matches([' ', '.', '-']);
-    if value.is_empty() {
-        "environment"
+fn environment_card(
+    ui: &mut egui::Ui,
+    index: usize,
+    worktree: &GitWorktree,
+    primary: bool,
+    selected: bool,
+    running: bool,
+    drive_letter: char,
+) -> Option<UiAction> {
+    let mut action = None;
+    let fill = if selected { CARD_SELECTED } else { CARD };
+    let stroke = if selected {
+        Stroke::new(1.5, ACCENT)
     } else {
-        value
+        Stroke::new(1.0, Color32::from_gray(55))
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(10)
+        .inner_margin(16)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let branch = worktree.branch_name().unwrap_or("Detached HEAD");
+                if ui
+                    .add(egui::Button::selectable(
+                        selected,
+                        RichText::new(branch).size(18.0).strong(),
+                    ))
+                    .clicked()
+                {
+                    action = Some(UiAction::Select(index));
+                }
+                ui.label(
+                    RichText::new(if primary { "PRIMARY" } else { "WORKTREE" })
+                        .small()
+                        .color(if primary {
+                            ACCENT
+                        } else {
+                            Color32::from_gray(140)
+                        }),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(if running {
+                            "●  Running"
+                        } else {
+                            "○  Stopped"
+                        })
+                        .color(if running {
+                            SUCCESS
+                        } else {
+                            Color32::from_gray(150)
+                        }),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "{}:\\  →  {}",
+                    drive_letter.to_ascii_uppercase(),
+                    worktree.path.display()
+                ))
+                .monospace()
+                .color(Color32::from_gray(175)),
+            );
+            if worktree.is_locked {
+                ui.label(RichText::new("Locked by Git").color(WARNING));
+            }
+            if let Some(reason) = &worktree.prunable_reason {
+                ui.label(RichText::new(reason).color(WARNING));
+            }
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Delphi").clicked() {
+                    action = Some(UiAction::Launch(index, "Delphi"));
+                }
+                if ui.button("VS Code").clicked() {
+                    action = Some(UiAction::Launch(index, "VS Code"));
+                }
+                if ui.button("Terminal").clicked() {
+                    action = Some(UiAction::Launch(index, "Terminal"));
+                }
+                if ui.button("Build").clicked() {
+                    action = Some(UiAction::Build(index));
+                }
+                if ui.button("Explorer").clicked() {
+                    action = Some(UiAction::Explorer(index));
+                }
+                ui.add_space(10.0);
+                if running && ui.button(RichText::new("Stop").color(WARNING)).clicked() {
+                    action = Some(UiAction::Stop(index));
+                }
+                if !primary
+                    && !running
+                    && ui.button(RichText::new("Remove").color(DANGER)).clicked()
+                {
+                    action = Some(UiAction::Remove(index));
+                }
+            });
+        });
+    action
+}
+
+impl SettingsForm {
+    fn from_settings(settings: &AppSettings) -> Self {
+        let app = |name: &str| settings.application(name).cloned().unwrap_or_default();
+        let delphi = app("Delphi");
+        let vscode = app("VS Code");
+        let terminal = app("Terminal");
+        Self {
+            repository: settings.repository_path.display().to_string(),
+            worktrees_root: settings.worktrees_root.display().to_string(),
+            drive_letter: settings.virtual_drive_letter.to_string(),
+            base_branch: settings.default_base_branch.clone(),
+            git: settings.git_executable.display().to_string(),
+            delphi: delphi.executable_path.display().to_string(),
+            delphi_arguments: delphi.arguments,
+            vscode: vscode.executable_path.display().to_string(),
+            terminal: terminal.executable_path.display().to_string(),
+            build_command: settings.build.command.clone(),
+            build_arguments: settings.build.arguments.clone(),
+            build_directory: settings.build.working_directory.clone(),
+        }
     }
-    .to_owned()
+
+    fn into_settings(self, mut settings: AppSettings) -> AnyResult<AppSettings> {
+        settings.repository_path = PathBuf::from(self.repository.trim());
+        settings.worktrees_root = PathBuf::from(self.worktrees_root.trim());
+        settings.virtual_drive_letter = self
+            .drive_letter
+            .chars()
+            .next()
+            .ok_or("Virtual drive letter is required")?
+            .to_ascii_uppercase();
+        settings.default_base_branch = self.base_branch.trim().to_owned();
+        settings.git_executable = PathBuf::from(self.git.trim());
+        let root = format!("{}:\\", settings.virtual_drive_letter);
+        settings.set_application(ApplicationProfile {
+            name: "Delphi".into(),
+            executable_path: PathBuf::from(self.delphi.trim()),
+            arguments: self.delphi_arguments,
+            working_directory: root.clone(),
+        });
+        settings.set_application(ApplicationProfile {
+            name: "VS Code".into(),
+            executable_path: PathBuf::from(self.vscode.trim()),
+            arguments: root.clone(),
+            working_directory: root.clone(),
+        });
+        settings.set_application(ApplicationProfile {
+            name: "Terminal".into(),
+            executable_path: PathBuf::from(self.terminal.trim()),
+            arguments: String::new(),
+            working_directory: root,
+        });
+        settings.build.command = self.build_command;
+        settings.build.arguments = self.build_arguments;
+        settings.build.working_directory = self.build_directory;
+        settings::validate(&settings)?;
+        Ok(settings)
+    }
+}
+
+fn configure_theme(context: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = Color32::from_rgb(17, 20, 27);
+    visuals.window_fill = Color32::from_rgb(24, 28, 37);
+    visuals.selection.bg_fill = ACCENT;
+    visuals.hyperlink_color = ACCENT;
+    context.set_visuals(visuals);
+    context.style_mut_of(egui::Theme::Dark, |style| {
+        style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+        style.spacing.button_padding = Vec2::new(12.0, 7.0);
+    });
+}
+
+fn text_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
+    ui.horizontal(|ui| {
+        ui.add_sized([155.0, 24.0], egui::Label::new(label));
+        ui.add_sized([520.0, 24.0], egui::TextEdit::singleline(value));
+    });
+}
+
+fn file_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
+    ui.horizontal(|ui| {
+        ui.add_sized([155.0, 24.0], egui::Label::new(label));
+        ui.add_sized([430.0, 24.0], egui::TextEdit::singleline(value));
+        if ui.button("Browse…").clicked()
+            && let Some(path) = pick_file(value)
+        {
+            *value = path.display().to_string();
+        }
+    });
+}
+
+fn folder_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
+    ui.horizontal(|ui| {
+        ui.add_sized([155.0, 24.0], egui::Label::new(label));
+        ui.add_sized([430.0, 24.0], egui::TextEdit::singleline(value));
+        if ui.button("Browse…").clicked()
+            && let Some(path) = pick_folder(value)
+        {
+            *value = path.display().to_string();
+        }
+    });
+}
+
+fn pick_file(current: &str) -> Option<PathBuf> {
+    let mut dialog =
+        FileDialog::new().add_filter("Programs and scripts", &["exe", "cmd", "bat", "com"]);
+    if let Some(parent) = Path::new(current).parent().filter(|path| path.is_dir()) {
+        dialog = dialog.set_directory(parent);
+    }
+    dialog.pick_file()
+}
+
+fn pick_folder(current: &str) -> Option<PathBuf> {
+    let mut dialog = FileDialog::new();
+    let current = Path::new(current);
+    if current.is_dir() {
+        dialog = dialog.set_directory(current);
+    }
+    dialog.pick_folder()
+}
+
+fn prepare_vs_code_profile(
+    profile: &mut ApplicationProfile,
+    environment: &DevelopmentEnvironment,
+) -> AnyResult<()> {
+    let local = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not defined")?;
+    let user_data = PathBuf::from(local)
+        .join("ParallelDev")
+        .join("VSCode")
+        .join(safe_directory_name(&environment.branch_name));
+    std::fs::create_dir_all(&user_data)?;
+    let target = if profile.arguments.trim().is_empty() {
+        format!("{}:\\", environment.virtual_drive_letter)
+    } else {
+        profile.arguments.clone()
+    };
+    profile.arguments = format!(
+        "--new-window --user-data-dir {} {}",
+        quote_argument(&user_data).to_string_lossy(),
+        target
+    );
+    Ok(())
 }
 
 fn apply_runtime_defaults(settings: &mut AppSettings) {
@@ -716,13 +1025,10 @@ fn apply_runtime_defaults(settings: &mut AppSettings) {
 }
 
 fn discover_vs_code() -> Option<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
-    let program_files_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
     let roots = [
-        local.map(|path| path.join("Programs")),
-        program_files,
-        program_files_x86,
+        std::env::var_os("LOCALAPPDATA").map(|path| PathBuf::from(path).join("Programs")),
+        std::env::var_os("ProgramFiles").map(PathBuf::from),
+        std::env::var_os("ProgramFiles(x86)").map(PathBuf::from),
     ];
     for (directory, executable) in [
         ("Microsoft VS Code", "Code.exe"),
@@ -736,4 +1042,52 @@ fn discover_vs_code() -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn shell_open(path: &Path) -> AnyResult<()> {
+    let verb = wide("open");
+    let file = wide(path);
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if result <= 32 {
+        Err(format!(
+            "Could not open {} (ShellExecute error {result})",
+            path.display()
+        )
+        .into())
+    } else {
+        Ok(())
+    }
+}
+
+fn safe_directory_name(value: &str) -> String {
+    let value: String = value
+        .chars()
+        .map(|character| match character {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '-',
+            _ => character,
+        })
+        .collect();
+    let value = value.trim_matches([' ', '.', '-']);
+    if value.is_empty() {
+        "environment"
+    } else {
+        value
+    }
+    .to_owned()
+}
+
+fn key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+fn same_path(left: &Path, right: &Path) -> bool {
+    key(left) == key(right)
 }

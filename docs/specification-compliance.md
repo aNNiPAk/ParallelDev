@@ -2,7 +2,7 @@
 
 | Area | Rust implementation |
 |---|---|
-| Native application | Rust 2024 and raw Win32 controls through `windows-sys`; one MSVC executable. |
+| Native application | Rust 2024 with `eframe`/`egui`, native dialogs, and direct Win32 system APIs; one MSVC executable. |
 | Git | Direct `git.exe` execution, porcelain worktree parsing, new/existing branch creation, safe normal removal, primary worktree protection. |
 | Settings | JSON under `%LOCALAPPDATA%`; native file and directory pickers; atomic replacement with `MoveFileExW`. |
 | Isolation | Separate logon-session DOS-device namespace; one process host mode embedded in the main executable. |

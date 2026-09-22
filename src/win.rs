@@ -1,18 +1,10 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStrExt;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 
 pub fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain(Some(0)).collect()
-}
-
-pub fn from_wide(value: &[u16]) -> OsString {
-    let length = value
-        .iter()
-        .position(|item| *item == 0)
-        .unwrap_or(value.len());
-    OsString::from_wide(&value[..length])
 }
 
 pub fn quote_argument(value: impl AsRef<OsStr>) -> OsString {

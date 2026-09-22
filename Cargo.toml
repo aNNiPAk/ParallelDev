@@ -5,6 +5,8 @@ edition = "2024"
 rust-version = "1.98"
 
 [dependencies]
+eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow"] }
+rfd = { version = "0.17.2", default-features = false, features = ["common-controls-v6"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 windows-sys = { version = "0.61.2", features = [
@@ -13,17 +15,11 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Security",
     "Win32_Security_Authentication_Identity",
     "Win32_Storage_FileSystem",
-    "Win32_System_Com",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
-    "Win32_UI_Controls",
-    "Win32_UI_Controls_Dialogs",
-    "Win32_UI_HiDpi",
-    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
-    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

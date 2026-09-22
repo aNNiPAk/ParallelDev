@@ -5,7 +5,9 @@ ParallelDev is a small native Windows application for running several Git worktr
 ## Stack
 
 - Rust 2024, target `x86_64-pc-windows-msvc`;
-- raw Win32 controls and native file/folder pickers through `windows-sys`;
+- `eframe`/`egui` desktop UI with the lightweight OpenGL renderer;
+- native Windows file/folder pickers through `rfd`;
+- direct Win32 process, Job Object, shell, and device-mapping APIs through `windows-sys`;
 - `git.exe` (commands are compatible with Git 2.24);
 - `serde_json` settings in `%LOCALAPPDATA%\ParallelDev\settings.json`;
 - `CreateProcessWithLogonW`, DOS-device mappings, and Job Objects for isolated processes.
@@ -32,7 +34,7 @@ artifacts\rust\ParallelDev.exe
 
 ## UI
 
-The main window lists the primary checkout and additional worktrees. It provides Quick Fix, existing-branch environment creation, refresh, settings, Delphi, VS Code, Terminal, Build, Explorer, Stop, and Remove actions.
+The egui main window presents each checkout as a responsive environment card with branch, kind, status, mapping, and contextual actions. It provides Quick Fix, new/existing branch environment creation, refresh, settings, Delphi, VS Code, Terminal, Build, Explorer, Stop, and Remove actions.
 
 Settings uses native folder pickers for repository/worktree/build directories and native file pickers for Git, Delphi, VS Code, Terminal, and Build executables. VS Code is started with a worktree-specific `--user-data-dir`; Explorer intentionally opens the physical worktree path.
 
