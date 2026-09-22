@@ -12,7 +12,7 @@ use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, WAIT_OBJECT_0};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, OPEN_ALWAYS,
@@ -385,7 +385,7 @@ fn open_output(path: &Path) -> io::Result<OwnedHandle> {
             &security,
             OPEN_ALWAYS,
             FILE_ATTRIBUTE_NORMAL,
-            INVALID_HANDLE_VALUE,
+            std::ptr::null_mut(),
         )
     };
     OwnedHandle::new(handle)

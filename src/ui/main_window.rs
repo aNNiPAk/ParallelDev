@@ -65,7 +65,8 @@ pub fn run() -> AnyResult<()> {
     }
     unsafe { register() };
     let settings_path = settings::default_path()?;
-    let loaded = settings::load(&settings_path).unwrap_or_default();
+    let mut loaded = settings::load(&settings_path).unwrap_or_default();
+    apply_runtime_defaults(&mut loaded);
     let needs_settings = loaded.repository_path.as_os_str().is_empty();
     let state = Box::new(State {
         settings_path,
@@ -349,6 +350,21 @@ fn create_environment(window: HWND, state: &mut State, is_new: bool) -> AnyResul
         service.create_existing(&request.branch, &request.path)?;
     }
     unsafe { refresh(window, state) }?;
+    if is_new
+        && let Some(index) = state
+            .worktrees
+            .iter()
+            .position(|worktree| same_path(&worktree.path, &request.path))
+    {
+        unsafe { SendMessageW(state.list, LB_SETCURSEL, index, 0) };
+        if state
+            .settings
+            .application("Delphi")
+            .is_some_and(|profile| !profile.executable_path.as_os_str().is_empty())
+        {
+            launch_named(state, "Delphi", None)?;
+        }
+    }
     Ok(())
 }
 
@@ -676,4 +692,48 @@ fn safe_directory_name(value: &str) -> String {
         value
     }
     .to_owned()
+}
+
+fn apply_runtime_defaults(settings: &mut AppSettings) {
+    if settings.application("Terminal").is_none() {
+        settings.set_application(ApplicationProfile {
+            name: "Terminal".into(),
+            executable_path: PathBuf::from("cmd.exe"),
+            arguments: String::new(),
+            working_directory: format!("{}:\\", settings.virtual_drive_letter),
+        });
+    }
+    if settings.application("VS Code").is_none()
+        && let Some(executable_path) = discover_vs_code()
+    {
+        settings.set_application(ApplicationProfile {
+            name: "VS Code".into(),
+            executable_path,
+            arguments: format!("{}:\\", settings.virtual_drive_letter),
+            working_directory: format!("{}:\\", settings.virtual_drive_letter),
+        });
+    }
+}
+
+fn discover_vs_code() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let program_files_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+    let roots = [
+        local.map(|path| path.join("Programs")),
+        program_files,
+        program_files_x86,
+    ];
+    for (directory, executable) in [
+        ("Microsoft VS Code", "Code.exe"),
+        ("Microsoft VS Code Insiders", "Code - Insiders.exe"),
+    ] {
+        for root in roots.iter().flatten() {
+            let candidate = root.join(directory).join(executable);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
