@@ -36,6 +36,8 @@ artifacts\rust\ParallelDev.exe
 
 The egui main window uses a compact workspace dashboard: repository and runtime summary, clear environment cards, focused launch actions, and a separate menu for less common operations. Quick Fix is the primary workflow, while settings are split into Workspace, Applications, and Build sections.
 
+The interface forces a consistent high-contrast dark theme instead of inheriting mixed system widget colors. On Windows it uses the installed Segoe UI font, with egui's bundled font as a fallback.
+
 Settings uses native folder pickers for repository/worktree/build directories and native file pickers for Git, Delphi, VS Code, Terminal, and Build executables. VS Code is started with a worktree-specific `--user-data-dir`; Explorer intentionally opens the physical worktree path.
 
 Runtime logs are written directly beside the executable: daily `ParallelDev-YYYYMMDD.log` files and per-build `Build-*.log` files. The executable directory therefore must be writable.

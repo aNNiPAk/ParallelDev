@@ -17,13 +17,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 type AnyResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
-const BACKGROUND: Color32 = Color32::from_rgb(13, 16, 23);
-const SURFACE: Color32 = Color32::from_rgb(22, 26, 36);
-const SURFACE_RAISED: Color32 = Color32::from_rgb(28, 33, 45);
-const BORDER: Color32 = Color32::from_rgb(47, 54, 70);
-const TEXT_MUTED: Color32 = Color32::from_rgb(145, 153, 171);
-const ACCENT: Color32 = Color32::from_rgb(112, 126, 255);
-const ACCENT_HOVER: Color32 = Color32::from_rgb(127, 140, 255);
+const BACKGROUND: Color32 = Color32::from_rgb(15, 18, 24);
+const SURFACE: Color32 = Color32::from_rgb(24, 29, 39);
+const SURFACE_RAISED: Color32 = Color32::from_rgb(34, 41, 54);
+const BORDER: Color32 = Color32::from_rgb(70, 81, 104);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(244, 246, 250);
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(199, 205, 218);
+const TEXT_MUTED: Color32 = Color32::from_rgb(170, 179, 197);
+const ACCENT: Color32 = Color32::from_rgb(88, 101, 242);
+const ACCENT_HOVER: Color32 = Color32::from_rgb(105, 119, 255);
 const SUCCESS: Color32 = Color32::from_rgb(67, 203, 133);
 const WARNING: Color32 = Color32::from_rgb(246, 185, 77);
 const DANGER: Color32 = Color32::from_rgb(244, 105, 116);
@@ -496,7 +498,7 @@ impl ParallelDevApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("REPOSITORY")
-                            .small()
+                            .size(11.5)
                             .strong()
                             .color(TEXT_MUTED),
                     );
@@ -505,7 +507,7 @@ impl ParallelDevApp {
                     } else {
                         self.settings.repository_path.display().to_string()
                     };
-                    ui.label(RichText::new(repository).monospace().color(Color32::WHITE));
+                    ui.label(RichText::new(repository).monospace().color(TEXT_PRIMARY));
                 });
             });
     }
@@ -536,7 +538,7 @@ impl ParallelDevApp {
                         ui.label(
                             RichText::new(&self.settings.default_base_branch)
                                 .monospace()
-                                .color(Color32::WHITE),
+                                .color(TEXT_PRIMARY),
                         );
                         ui.label(RichText::new("Default base").color(TEXT_MUTED));
                     });
@@ -546,10 +548,15 @@ impl ParallelDevApp {
 
     fn environments(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Environments").size(20.0).strong());
+            ui.label(
+                RichText::new("Environments")
+                    .size(20.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
             ui.label(
                 RichText::new(format!("{} total", self.worktrees.len()))
-                    .small()
+                    .size(12.0)
                     .color(TEXT_MUTED),
             );
         });
@@ -562,7 +569,12 @@ impl ParallelDevApp {
                 .inner_margin(28)
                 .show(ui, |ui| {
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("No environments yet").size(20.0).strong());
+                        ui.label(
+                            RichText::new("No environments yet")
+                                .size(20.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
                         ui.label(
                             RichText::new(
                                 "Choose your primary Git repository to load its worktrees.",
@@ -617,8 +629,14 @@ impl ParallelDevApp {
             .inner_margin(10)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(if self.notice.is_error { "!" } else { "●" }).color(color),
+                    badge(
+                        ui,
+                        if self.notice.is_error {
+                            "ERROR"
+                        } else {
+                            "READY"
+                        },
+                        color,
                     );
                     ui.label(RichText::new(&self.notice.text).color(color));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -657,7 +675,12 @@ impl ParallelDevApp {
             .min_width(760.0)
             .max_height(720.0)
             .show(context, |ui| {
-                ui.label(RichText::new("Configure ParallelDev").size(22.0).strong());
+                ui.label(
+                    RichText::new("Configure ParallelDev")
+                        .size(22.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
                 ui.label(
                     RichText::new("Machine-specific paths are stored only on this computer.")
                         .color(TEXT_MUTED),
@@ -796,13 +819,18 @@ impl ParallelDevApp {
                 } else {
                     "Attach an existing branch or create a new isolated workspace."
                 };
-                ui.label(RichText::new(form.title).size(22.0).strong());
+                ui.label(
+                    RichText::new(form.title)
+                        .size(22.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
                 ui.label(RichText::new(subtitle).color(TEXT_MUTED));
                 ui.add_space(12.0);
                 if !form.lock_mode {
                     ui.label(
                         RichText::new("BRANCH MODE")
-                            .small()
+                            .size(11.5)
                             .strong()
                             .color(TEXT_MUTED),
                     );
@@ -968,18 +996,18 @@ fn environment_card(
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
                         let branch = worktree.branch_name().unwrap_or("Detached HEAD");
-                        ui.label(RichText::new(branch).size(19.0).strong());
+                        ui.label(
+                            RichText::new(branch)
+                                .size(19.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
                         badge(
                             ui,
                             if primary { "PRIMARY" } else { "WORKTREE" },
                             if primary { ACCENT } else { TEXT_MUTED },
                         );
                     });
-                    ui.label(
-                        RichText::new(worktree.path.display().to_string())
-                            .monospace()
-                            .color(TEXT_MUTED),
-                    );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     status_badge(ui, running, process_count);
@@ -994,7 +1022,7 @@ fn environment_card(
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("MAPPED DRIVE")
-                                .small()
+                                .size(11.5)
                                 .strong()
                                 .color(TEXT_MUTED),
                         );
@@ -1005,7 +1033,7 @@ fn environment_card(
                                 worktree.path.display()
                             ))
                             .monospace()
-                            .color(Color32::WHITE),
+                            .color(TEXT_PRIMARY),
                         );
                     });
                 });
@@ -1017,12 +1045,10 @@ fn environment_card(
                 ui.label(RichText::new(reason).color(WARNING));
             }
             ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("OPEN WITH")
-                        .small()
+                        .size(11.5)
                         .strong()
                         .color(TEXT_MUTED),
                 );
@@ -1039,7 +1065,7 @@ fn environment_card(
                     action = Some(UiAction::Build(index));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.menu_button(RichText::new("More").color(TEXT_MUTED), |ui| {
+                    ui.menu_button(RichText::new("More").color(TEXT_SECONDARY), |ui| {
                         if ui.button("Open folder").clicked() {
                             action = Some(UiAction::Explorer(index));
                             ui.close();
@@ -1135,20 +1161,34 @@ impl SettingsForm {
 }
 
 fn configure_theme(context: &egui::Context) {
+    context.set_theme(egui::Theme::Dark);
+    configure_fonts(context);
     let mut visuals = egui::Visuals::dark();
+    visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.panel_fill = BACKGROUND;
     visuals.window_fill = SURFACE;
-    visuals.extreme_bg_color = Color32::from_rgb(17, 20, 29);
+    visuals.extreme_bg_color = Color32::from_rgb(18, 22, 30);
     visuals.faint_bg_color = SURFACE_RAISED;
     visuals.window_stroke = Stroke::new(1.0, BORDER);
     visuals.selection.bg_fill = ACCENT;
-    visuals.hyperlink_color = ACCENT;
+    visuals.selection.stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.hyperlink_color = ACCENT_HOVER;
+    visuals.warn_fg_color = WARNING;
+    visuals.error_fg_color = DANGER;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_SECONDARY);
     visuals.widgets.inactive.bg_fill = SURFACE_RAISED;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(38, 44, 59);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_HOVER);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
     visuals.widgets.active.bg_fill = Color32::from_rgb(45, 51, 70);
     visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.open.bg_fill = SURFACE_RAISED;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0, ACCENT);
     context.set_visuals(visuals);
     context.style_mut_of(egui::Theme::Dark, |style| {
         style.spacing.item_spacing = Vec2::new(10.0, 8.0);
@@ -1161,6 +1201,27 @@ fn configure_theme(context: &egui::Context) {
             .text_styles
             .insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
     });
+}
+
+fn configure_fonts(context: &egui::Context) {
+    let Some(windows_directory) = std::env::var_os("WINDIR") else {
+        return;
+    };
+    let path = PathBuf::from(windows_directory)
+        .join("Fonts")
+        .join("segoeui.ttf");
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "Segoe UI".to_owned(),
+        egui::FontData::from_owned(bytes).into(),
+    );
+    if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        family.insert(0, "Segoe UI".to_owned());
+    }
+    context.set_fonts(fonts);
 }
 
 fn text_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
@@ -1201,12 +1262,17 @@ fn folder_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
 }
 
 fn field_label(ui: &mut egui::Ui, label: &str) {
-    ui.label(RichText::new(label).small().strong().color(TEXT_MUTED));
+    ui.label(
+        RichText::new(label)
+            .size(12.0)
+            .strong()
+            .color(TEXT_SECONDARY),
+    );
 }
 
 fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(label).strong().color(Color32::WHITE))
+        egui::Button::new(RichText::new(label).strong().color(TEXT_PRIMARY))
             .fill(ACCENT)
             .stroke(Stroke::NONE)
             .corner_radius(8)
@@ -1216,7 +1282,7 @@ fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 
 fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(label).color(Color32::WHITE))
+        egui::Button::new(RichText::new(label).color(TEXT_PRIMARY))
             .fill(SURFACE_RAISED)
             .stroke(Stroke::new(1.0, BORDER))
             .corner_radius(8)
@@ -1226,7 +1292,7 @@ fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 
 fn quiet_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(label).color(TEXT_MUTED))
+        egui::Button::new(RichText::new(label).color(TEXT_SECONDARY))
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::NONE)
             .corner_radius(8),
@@ -1235,7 +1301,7 @@ fn quiet_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 
 fn tool_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(label).color(Color32::WHITE))
+        egui::Button::new(RichText::new(label).color(TEXT_PRIMARY))
             .fill(SURFACE_RAISED)
             .stroke(Stroke::new(1.0, BORDER))
             .corner_radius(7)
@@ -1263,13 +1329,8 @@ fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 
 fn metric(ui: &mut egui::Ui, value: &str, label: &str) {
     ui.vertical(|ui| {
-        ui.label(
-            RichText::new(value)
-                .size(18.0)
-                .strong()
-                .color(Color32::WHITE),
-        );
-        ui.label(RichText::new(label).small().color(TEXT_MUTED));
+        ui.label(RichText::new(value).size(18.0).strong().color(TEXT_PRIMARY));
+        ui.label(RichText::new(label).size(12.0).color(TEXT_MUTED));
     });
 }
 
@@ -1280,7 +1341,7 @@ fn badge(ui: &mut egui::Ui, label: &str, color: Color32) {
         .corner_radius(6)
         .inner_margin(egui::Margin::symmetric(7, 3))
         .show(ui, |ui| {
-            ui.label(RichText::new(label).small().strong().color(color));
+            ui.label(RichText::new(label).size(11.5).strong().color(color));
         });
 }
 
@@ -1316,12 +1377,12 @@ fn settings_nav_button(
     {
         *current = section;
     }
-    ui.label(RichText::new(description).small().color(TEXT_MUTED));
+    ui.label(RichText::new(description).size(12.0).color(TEXT_MUTED));
     ui.add_space(8.0);
 }
 
 fn section_intro(ui: &mut egui::Ui, title: &str, description: &str) {
-    ui.label(RichText::new(title).size(19.0).strong());
+    ui.label(RichText::new(title).size(19.0).strong().color(TEXT_PRIMARY));
     ui.label(RichText::new(description).color(TEXT_MUTED));
     ui.add_space(12.0);
 }
