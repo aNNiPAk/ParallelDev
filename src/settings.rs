@@ -2,6 +2,7 @@ use crate::model::AppSettings;
 use std::error::Error;
 use std::fs;
 use std::io;
+use std::path::Component;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
@@ -65,6 +66,27 @@ pub fn validate(settings: &AppSettings) -> SettingsResult<()> {
     if settings.git_executable.as_os_str().is_empty() {
         return Err("Git executable is required".into());
     }
+    for directory in &settings.shared_directories {
+        let directory = directory.trim();
+        let path = Path::new(directory);
+        if directory.is_empty()
+            || path.is_absolute()
+            || path.components().any(|component| {
+                matches!(
+                    component,
+                    Component::Prefix(_)
+                        | Component::RootDir
+                        | Component::ParentDir
+                        | Component::CurDir
+                )
+            })
+        {
+            return Err(format!(
+                "shared directory must be a relative path inside the repository: {directory}"
+            )
+            .into());
+        }
+    }
     if !settings.repository_path.as_os_str().is_empty()
         && !settings.worktrees_root.as_os_str().is_empty()
         && is_inside(&settings.repository_path, &settings.worktrees_root)?
@@ -106,5 +128,17 @@ mod tests {
         save(&path, &expected).unwrap();
         assert_eq!(load(&path).unwrap(), expected);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shared_directories_must_stay_relative() {
+        let mut settings = AppSettings {
+            shared_directories: vec![r"..\outside".to_owned()],
+            ..AppSettings::default()
+        };
+        assert!(validate(&settings).is_err());
+
+        settings.shared_directories = vec![r"ThirdParty\Runtime".to_owned()];
+        assert!(validate(&settings).is_ok());
     }
 }

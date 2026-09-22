@@ -1,4 +1,7 @@
-use crate::environment::{ControlledProcess, ProcessLauncher};
+use crate::environment::{
+    ControlledProcess, ProcessLauncher, create_shared_directory_junctions,
+    has_shared_directory_junctions, remove_shared_directory_junctions, validate_shared_directories,
+};
 use crate::git::{GitRunner, WorktreeService, default_worktree_path};
 use crate::logging;
 use crate::model::{
@@ -89,6 +92,7 @@ struct CreateForm {
     base: String,
     path: String,
     path_auto: bool,
+    link_shared_directories: bool,
     start_immediately: bool,
     open_delphi: bool,
 }
@@ -100,6 +104,7 @@ struct SettingsForm {
     drive_letter: String,
     base_branch: String,
     git: String,
+    shared_directories: String,
     delphi: String,
     delphi_arguments: String,
     vscode: String,
@@ -113,8 +118,17 @@ enum UiAction {
     Launch(usize, &'static str),
     Build(usize),
     Explorer(usize),
+    LinkDependencies(usize),
     Stop(usize),
     Remove(usize),
+}
+
+#[derive(Clone, Copy)]
+struct CardState {
+    primary: bool,
+    running: bool,
+    process_count: usize,
+    shared_directories: bool,
 }
 
 impl ParallelDevApp {
@@ -199,6 +213,7 @@ impl ParallelDevApp {
             base: self.settings.default_base_branch.clone(),
             path: String::new(),
             path_auto: true,
+            link_shared_directories: false,
             start_immediately: quick_fix,
             open_delphi: quick_fix,
         });
@@ -214,10 +229,32 @@ impl ParallelDevApp {
         } else {
             PathBuf::from(form.path.trim())
         };
+        if form.link_shared_directories {
+            if self.settings.shared_directories.is_empty() {
+                return Err(
+                    "Configure at least one shared dependency directory in Settings".into(),
+                );
+            }
+            validate_shared_directories(
+                &self.settings.repository_path,
+                &self.settings.shared_directories,
+            )?;
+        }
         let service = WorktreeService::new(self.git());
         match form.mode {
             CreateMode::New => service.create_new(branch, form.base.trim(), &path)?,
             CreateMode::Existing => service.create_existing(branch, &path)?,
+        };
+        let junction_error = if form.link_shared_directories {
+            create_shared_directory_junctions(
+                &self.settings.repository_path,
+                &path,
+                &self.settings.shared_directories,
+            )
+            .err()
+            .map(|error| error.to_string())
+        } else {
+            None
         };
         self.refresh()?;
         let index = self
@@ -239,7 +276,17 @@ impl ParallelDevApp {
                 self.launch_named(index, profile, None)?;
             }
         }
-        self.info(format!("Environment {branch} created"));
+        if let Some(error) = junction_error {
+            self.error(format!(
+                "Environment {branch} was created, but shared directories could not be linked: {error}"
+            ));
+        } else if form.link_shared_directories {
+            self.info(format!(
+                "Environment {branch} created with shared dependencies"
+            ));
+        } else {
+            self.info(format!("Environment {branch} created"));
+        }
         Ok(())
     }
 
@@ -349,6 +396,34 @@ impl ParallelDevApp {
         shell_open(&worktree.path)
     }
 
+    fn link_dependencies(&mut self, index: usize) -> AnyResult<()> {
+        if index == 0 {
+            return Err("The primary worktree already owns the shared directories".into());
+        }
+        if self.settings.shared_directories.is_empty() {
+            return Err("Configure shared dependency directories in Settings".into());
+        }
+        let worktree = self
+            .worktrees
+            .get(index)
+            .ok_or("Environment no longer exists")?;
+        let junctions = create_shared_directory_junctions(
+            &self.settings.repository_path,
+            &worktree.path,
+            &self.settings.shared_directories,
+        )?;
+        if junctions.is_empty() {
+            self.info("Shared dependency junctions are already up to date");
+        } else {
+            self.info(format!(
+                "Created {} shared dependency junction{}",
+                junctions.len(),
+                if junctions.len() == 1 { "" } else { "s" }
+            ));
+        }
+        Ok(())
+    }
+
     fn request_stop(&mut self, index: usize) -> AnyResult<()> {
         let worktree = self
             .worktrees
@@ -403,7 +478,23 @@ impl ParallelDevApp {
         if git.has_changes(&path)? {
             return Err("This worktree has modified or untracked files and was not removed".into());
         }
-        WorktreeService::new(git).remove(&path)?;
+        let removed_junctions =
+            remove_shared_directory_junctions(&path, &self.settings.shared_directories)?;
+        if let Err(error) = WorktreeService::new(git).remove(&path) {
+            if !removed_junctions.is_empty() {
+                let restore = removed_junctions
+                    .iter()
+                    .filter_map(|junction| junction.strip_prefix(&path).ok())
+                    .map(|relative| relative.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>();
+                let _ = create_shared_directory_junctions(
+                    &self.settings.repository_path,
+                    &path,
+                    &restore,
+                );
+            }
+            return Err(error.into());
+        }
         self.refresh()?;
         self.info(format!(
             "Removed worktree {}. The branch was kept.",
@@ -450,6 +541,7 @@ impl ParallelDevApp {
             UiAction::Launch(index, name) => self.launch_named(index, name, None),
             UiAction::Build(index) => self.launch_build(index),
             UiAction::Explorer(index) => self.open_explorer(index),
+            UiAction::LinkDependencies(index) => self.link_dependencies(index),
             UiAction::Stop(index) => self.request_stop(index),
             UiAction::Remove(index) => self.remove(index),
         };
@@ -600,9 +692,15 @@ impl ParallelDevApp {
                         ui,
                         index,
                         worktree,
-                        index == 0,
-                        self.is_running(worktree),
-                        self.process_count(worktree),
+                        CardState {
+                            primary: index == 0,
+                            running: self.is_running(worktree),
+                            process_count: self.process_count(worktree),
+                            shared_directories: has_shared_directory_junctions(
+                                &worktree.path,
+                                &self.settings.shared_directories,
+                            ),
+                        },
                         self.settings.virtual_drive_letter,
                     ) {
                         action = Some(next);
@@ -742,6 +840,18 @@ impl ParallelDevApp {
                                         );
                                     });
                                     file_field(ui, "Git executable", &mut form.git);
+                                    field_label(ui, "Shared dependency directories");
+                                    ui.label(
+                                        RichText::new(
+                                            "One repository-relative directory per line. Example: node_modules or ThirdParty\\Runtime",
+                                        )
+                                        .size(12.0)
+                                        .color(TEXT_MUTED),
+                                    );
+                                    ui.add_sized(
+                                        [ui.available_width(), 86.0],
+                                        egui::TextEdit::multiline(&mut form.shared_directories),
+                                    );
                                 }
                                 SettingsSection::Applications => {
                                     section_intro(
@@ -881,6 +991,20 @@ impl ParallelDevApp {
                     .corner_radius(10)
                     .inner_margin(12)
                     .show(ui, |ui| {
+                        ui.checkbox(
+                            &mut form.link_shared_directories,
+                            "Link shared dependency directories from the primary checkout",
+                        );
+                        if form.link_shared_directories {
+                            ui.label(
+                                RichText::new(
+                                    "Configured directories will be junctions, so both branches use the same files.",
+                                )
+                                .size(12.0)
+                                .color(WARNING),
+                            );
+                            ui.add_space(4.0);
+                        }
                         ui.checkbox(&mut form.start_immediately, "Start environment immediately");
                         ui.add_enabled_ui(form.start_immediately, |ui| {
                             ui.checkbox(&mut form.open_delphi, "Open Delphi after creation");
@@ -980,9 +1104,7 @@ fn environment_card(
     ui: &mut egui::Ui,
     index: usize,
     worktree: &GitWorktree,
-    primary: bool,
-    running: bool,
-    process_count: usize,
+    state: CardState,
     drive_letter: char,
 ) -> Option<UiAction> {
     let mut action = None;
@@ -1004,13 +1126,16 @@ fn environment_card(
                         );
                         badge(
                             ui,
-                            if primary { "PRIMARY" } else { "WORKTREE" },
-                            if primary { ACCENT } else { TEXT_MUTED },
+                            if state.primary { "PRIMARY" } else { "WORKTREE" },
+                            if state.primary { ACCENT } else { TEXT_MUTED },
                         );
+                        if state.shared_directories {
+                            badge(ui, "SHARED DEPS", SUCCESS);
+                        }
                     });
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    status_badge(ui, running, process_count);
+                    status_badge(ui, state.running, state.process_count);
                 });
             });
             ui.add_space(10.0);
@@ -1070,7 +1195,14 @@ fn environment_card(
                             action = Some(UiAction::Explorer(index));
                             ui.close();
                         }
-                        if running
+                        if !state.primary
+                            && !state.shared_directories
+                            && ui.button("Share dependency directories").clicked()
+                        {
+                            action = Some(UiAction::LinkDependencies(index));
+                            ui.close();
+                        }
+                        if state.running
                             && ui
                                 .button(RichText::new("Stop environment").color(WARNING))
                                 .clicked()
@@ -1078,8 +1210,8 @@ fn environment_card(
                             action = Some(UiAction::Stop(index));
                             ui.close();
                         }
-                        if !primary
-                            && !running
+                        if !state.primary
+                            && !state.running
                             && ui
                                 .button(RichText::new("Remove worktree").color(DANGER))
                                 .clicked()
@@ -1088,10 +1220,10 @@ fn environment_card(
                             ui.close();
                         }
                     });
-                    if running && warning_button(ui, "Stop").clicked() {
+                    if state.running && warning_button(ui, "Stop").clicked() {
                         action = Some(UiAction::Stop(index));
                     }
-                    if !primary && !running && danger_button(ui, "Remove").clicked() {
+                    if !state.primary && !state.running && danger_button(ui, "Remove").clicked() {
                         action = Some(UiAction::Remove(index));
                     }
                 });
@@ -1112,6 +1244,7 @@ impl SettingsForm {
             drive_letter: settings.virtual_drive_letter.to_string(),
             base_branch: settings.default_base_branch.clone(),
             git: settings.git_executable.display().to_string(),
+            shared_directories: settings.shared_directories.join("\n"),
             delphi: delphi.executable_path.display().to_string(),
             delphi_arguments: delphi.arguments,
             vscode: vscode.executable_path.display().to_string(),
@@ -1133,6 +1266,13 @@ impl SettingsForm {
             .to_ascii_uppercase();
         settings.default_base_branch = self.base_branch.trim().to_owned();
         settings.git_executable = PathBuf::from(self.git.trim());
+        settings.shared_directories = self
+            .shared_directories
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
         let root = format!("{}:\\", settings.virtual_drive_letter);
         settings.set_application(ApplicationProfile {
             name: "Delphi".into(),
