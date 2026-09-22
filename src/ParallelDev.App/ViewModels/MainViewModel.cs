@@ -365,6 +365,13 @@ public sealed partial class MainViewModel : ObservableObject
             _git,
             _loggerFactory.CreateLogger<WorktreeService>());
         var processHost = Path.Combine(AppContext.BaseDirectory, "ParallelDev.ProcessHost.exe");
+        if (!File.Exists(processHost))
+        {
+            processHost = Environment.ProcessPath
+                ?? throw new InvalidOperationException("Cannot resolve the embedded process-host executable.");
+            _logger.LogInformation("Using the application executable as the embedded process host");
+        }
+
         _launcher = new LogonSessionProcessLauncher(processHost);
 
         var version = await _git.GetVersionAsync();

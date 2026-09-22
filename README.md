@@ -32,3 +32,13 @@ src\ParallelDev.App\bin\Debug\net10.0-windows10.0.19041.0\win-x64\ParallelDev.Ap
 ```
 
 Repository path, worktrees root, and build working directory can be entered manually or selected with the native Windows folder picker in Settings. Git, Delphi, VS Code, Terminal, and Build executable/command fields likewise provide a native file picker.
+
+## Single-file publish
+
+Create a self-contained x64 build distributed as one executable:
+
+```powershell
+dotnet publish src\ParallelDev.App\ParallelDev.App.csproj -p:PublishProfile=SingleFile --output artifacts\single-file
+```
+
+The resulting `ParallelDev.App.exe` contains the managed runtime, Windows App SDK native libraries, XAML resources, and the environment process-host entry point. Native files are extracted automatically to the standard .NET single-file cache when the program starts.

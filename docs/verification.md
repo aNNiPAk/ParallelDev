@@ -63,3 +63,7 @@ The test passed with VS Code Insiders 1.108.0. It launches two real instances co
 The unpackaged self-contained WinUI executable is launched and observed for five seconds. A running process plus the `%LocalAppData%\ParallelDev\Logs` startup records prove bootstrap, dependency injection, settings loading, logging, and initial window creation complete without immediate failure.
 
 The current automation host does not expose native Windows windows through its Computer Use surface, so a screenshot-based interaction pass could not be performed. Dialog behavior remains covered by build-time XAML compilation and the underlying service/view-model integration checks rather than being reported as visually verified.
+
+## Single-file package
+
+The `SingleFile` publish profile produces exactly one self-contained x64 file, `ParallelDev.App.exe`. The published executable passes both the UI startup smoke check and the complete process-isolation self-test when used directly as the ProcessHost executable. This proves that the embedded host mode still provides separate `R:` mappings, child inheritance, Job Object tracking, build capture, and graceful/forced stopping without a companion executable or DLLs.

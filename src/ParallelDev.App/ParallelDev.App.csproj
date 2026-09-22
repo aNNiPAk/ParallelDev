@@ -17,12 +17,20 @@
     <ProjectReference Include="../ParallelDev.Core/ParallelDev.Core.csproj" />
     <ProjectReference Include="../ParallelDev.Infrastructure/ParallelDev.Infrastructure.csproj" />
     <ProjectReference Include="../ParallelDev.Windows/ParallelDev.Windows.csproj" />
-    <ProjectReference Include="../ParallelDev.ProcessHost/ParallelDev.ProcessHost.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="../ParallelDev.ProcessHost/ParallelDev.ProcessHost.csproj"
+                      ReferenceOutputAssembly="false"
+                      Condition="'$(PublishSingleFile)' != 'true'" />
   </ItemGroup>
-  <Target Name="CopyProcessHost" AfterTargets="Build">
+  <Target Name="CopyProcessHost" AfterTargets="Build" Condition="'$(PublishSingleFile)' != 'true'">
     <ItemGroup>
       <ProcessHostFiles Include="../ParallelDev.ProcessHost/bin/$(Configuration)/$(TargetFramework)/ParallelDev.ProcessHost.*" />
     </ItemGroup>
     <Copy SourceFiles="@(ProcessHostFiles)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="RemoveSingleFilePublishSymbols" AfterTargets="Publish" Condition="'$(PublishSingleFile)' == 'true'">
+    <ItemGroup>
+      <SingleFilePublishSymbols Include="$(PublishDir)*.pdb" />
+    </ItemGroup>
+    <Delete Files="@(SingleFilePublishSymbols)" />
   </Target>
 </Project>
