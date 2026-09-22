@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>ParallelDev.Verification</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../ParallelDev.Core/ParallelDev.Core.csproj" />
+    <ProjectReference Include="../ParallelDev.Infrastructure/ParallelDev.Infrastructure.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,9 @@
+<Solution>
+  <Project Path="src/ParallelDev.Core/ParallelDev.Core.csproj" />
+  <Project Path="src/ParallelDev.Infrastructure/ParallelDev.Infrastructure.csproj" />
+  <Project Path="src/ParallelDev.Windows/ParallelDev.Windows.csproj" />
+  <Project Path="src/ParallelDev.ProcessHost/ParallelDev.ProcessHost.csproj" />
+  <Project Path="src/ParallelDev.ProofOfConcept/ParallelDev.ProofOfConcept.csproj" />
+  <Project Path="src/ParallelDev.App/ParallelDev.App.csproj" />
+  <Project Path="src/ParallelDev.Verification/ParallelDev.Verification.csproj" />
+</Solution>
