@@ -120,6 +120,11 @@ public sealed partial class MainWindow : Window
         var repositoryPicker = CreateDirectoryPickerRow(repository);
         var worktreesPicker = CreateDirectoryPickerRow(worktrees);
         var buildDirectoryPicker = CreateDirectoryPickerRow(buildDirectory);
+        var gitPicker = CreateFilePickerRow(git);
+        var delphiExecutablePicker = CreateFilePickerRow(delphiExecutable);
+        var vsCodeExecutablePicker = CreateFilePickerRow(vsCodeExecutable);
+        var terminalExecutablePicker = CreateFilePickerRow(terminalExecutable);
+        var buildCommandPicker = CreateFilePickerRow(buildCommand);
         var customProfiles = new TextBox
         {
             Header = "Custom applications (Name|Executable|Arguments|Working directory)",
@@ -131,9 +136,9 @@ public sealed partial class MainWindow : Window
         var panel = new StackPanel { Spacing = 10, Width = 520 };
         foreach (var element in new UIElement[]
                  {
-                     repositoryPicker, worktreesPicker, drive, baseBranch, git, delphiExecutable,
-                     delphiArguments, vsCodeExecutable, vsCodeArguments, terminalExecutable,
-                     terminalArguments, buildCommand, buildArguments, buildDirectoryPicker, customProfiles,
+                     repositoryPicker, worktreesPicker, drive, baseBranch, gitPicker, delphiExecutablePicker,
+                     delphiArguments, vsCodeExecutablePicker, vsCodeArguments, terminalExecutablePicker,
+                     terminalArguments, buildCommandPicker, buildArguments, buildDirectoryPicker, customProfiles,
                  })
         {
             panel.Children.Add(element);
@@ -318,7 +323,16 @@ public sealed partial class MainWindow : Window
             ItemsSource = branchNames,
         };
 
-    private Grid CreateDirectoryPickerRow(TextBox textBox)
+    private Grid CreateDirectoryPickerRow(TextBox textBox) =>
+        CreatePickerRow(textBox, PickDirectoryAsync, "Folder");
+
+    private Grid CreateFilePickerRow(TextBox textBox) =>
+        CreatePickerRow(textBox, PickFileAsync, "File");
+
+    private Grid CreatePickerRow(
+        TextBox textBox,
+        Func<Task<string?>> pickAsync,
+        string itemKind)
     {
         var grid = new Grid { ColumnSpacing = 8 };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -336,7 +350,7 @@ public sealed partial class MainWindow : Window
         {
             try
             {
-                var path = await PickDirectoryAsync();
+                var path = await pickAsync();
                 if (path is not null)
                 {
                     textBox.Text = path;
@@ -344,7 +358,7 @@ public sealed partial class MainWindow : Window
             }
             catch (Exception exception)
             {
-                ViewModel.StatusMessage = $"Folder picker failed: {exception.Message}";
+                ViewModel.StatusMessage = $"{itemKind} picker failed: {exception.Message}";
             }
         };
         grid.Children.Add(browse);
@@ -361,6 +375,18 @@ public sealed partial class MainWindow : Window
         InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
         var folder = await picker.PickSingleFolderAsync();
         return folder?.Path;
+    }
+
+    private async Task<string?> PickFileAsync()
+    {
+        var picker = new FileOpenPicker
+        {
+            SuggestedStartLocation = PickerLocationId.ComputerFolder,
+        };
+        picker.FileTypeFilter.Add("*");
+        InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+        var file = await picker.PickSingleFileAsync();
+        return file?.Path;
     }
 
     private static bool IsBuiltInProfile(string name) =>

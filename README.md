@@ -31,4 +31,4 @@ dotnet build ParallelDev.slnx
 src\ParallelDev.App\bin\Debug\net10.0-windows10.0.19041.0\win-x64\ParallelDev.App.exe
 ```
 
-Repository path, worktrees root, and build working directory can be entered manually or selected with the native Windows folder picker in Settings.
+Repository path, worktrees root, and build working directory can be entered manually or selected with the native Windows folder picker in Settings. Git, Delphi, VS Code, Terminal, and Build executable/command fields likewise provide a native file picker.
