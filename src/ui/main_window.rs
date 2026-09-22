@@ -17,19 +17,23 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 type AnyResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
-const ACCENT: Color32 = Color32::from_rgb(100, 149, 237);
-const SUCCESS: Color32 = Color32::from_rgb(79, 201, 126);
-const WARNING: Color32 = Color32::from_rgb(242, 180, 65);
-const DANGER: Color32 = Color32::from_rgb(239, 100, 100);
-const CARD: Color32 = Color32::from_rgb(28, 32, 42);
-const CARD_SELECTED: Color32 = Color32::from_rgb(34, 43, 61);
+const BACKGROUND: Color32 = Color32::from_rgb(13, 16, 23);
+const SURFACE: Color32 = Color32::from_rgb(22, 26, 36);
+const SURFACE_RAISED: Color32 = Color32::from_rgb(28, 33, 45);
+const BORDER: Color32 = Color32::from_rgb(47, 54, 70);
+const TEXT_MUTED: Color32 = Color32::from_rgb(145, 153, 171);
+const ACCENT: Color32 = Color32::from_rgb(112, 126, 255);
+const ACCENT_HOVER: Color32 = Color32::from_rgb(127, 140, 255);
+const SUCCESS: Color32 = Color32::from_rgb(67, 203, 133);
+const WARNING: Color32 = Color32::from_rgb(246, 185, 77);
+const DANGER: Color32 = Color32::from_rgb(244, 105, 116);
 
 pub fn run() -> AnyResult<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ParallelDev")
-            .with_inner_size([1120.0, 760.0])
-            .with_min_inner_size([900.0, 620.0]),
+            .with_inner_size([1180.0, 800.0])
+            .with_min_inner_size([860.0, 620.0]),
         renderer: eframe::Renderer::Glow,
         centered: true,
         ..Default::default()
@@ -47,9 +51,9 @@ struct ParallelDevApp {
     settings: AppSettings,
     worktrees: Vec<GitWorktree>,
     runtimes: HashMap<String, Vec<ControlledProcess>>,
-    selected: Option<usize>,
     notice: Notice,
     settings_form: Option<SettingsForm>,
+    settings_section: SettingsSection,
     create_form: Option<CreateForm>,
     force_stop: Option<usize>,
     last_build_log: Option<PathBuf>,
@@ -65,6 +69,13 @@ struct Notice {
 enum CreateMode {
     New,
     Existing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsSection {
+    Workspace,
+    Applications,
+    Build,
 }
 
 #[derive(Clone)]
@@ -97,7 +108,6 @@ struct SettingsForm {
 }
 
 enum UiAction {
-    Select(usize),
     Launch(usize, &'static str),
     Build(usize),
     Explorer(usize),
@@ -118,9 +128,9 @@ impl ParallelDevApp {
             settings,
             worktrees: Vec::new(),
             runtimes: HashMap::new(),
-            selected: None,
             notice: Notice::default(),
             settings_form: None,
+            settings_section: SettingsSection::Workspace,
             create_form: None,
             force_stop: None,
             last_build_log: None,
@@ -145,11 +155,6 @@ impl ParallelDevApp {
         let root = git.repository_root()?;
         let branches = git.local_branches()?;
         self.worktrees = git.worktrees()?;
-        if self.worktrees.is_empty() {
-            self.selected = None;
-        } else {
-            self.selected = Some(self.selected.unwrap_or(0).min(self.worktrees.len() - 1));
-        }
         self.info(format!(
             "{version}  ·  {} branches  ·  {} worktrees  ·  {}",
             branches.len(),
@@ -167,6 +172,7 @@ impl ParallelDevApp {
     }
 
     fn open_settings(&mut self) {
+        self.settings_section = SettingsSection::Workspace;
         self.settings_form = Some(SettingsForm::from_settings(&self.settings));
     }
 
@@ -216,7 +222,6 @@ impl ParallelDevApp {
             .worktrees
             .iter()
             .position(|worktree| same_path(&worktree.path, &path));
-        self.selected = index;
         if form.start_immediately {
             let profile = if form.open_delphi
                 && self
@@ -418,6 +423,10 @@ impl ParallelDevApp {
             .is_some_and(|items| !items.is_empty())
     }
 
+    fn process_count(&self, worktree: &GitWorktree) -> usize {
+        self.runtimes.get(&key(&worktree.path)).map_or(0, Vec::len)
+    }
+
     fn info(&mut self, text: impl Into<String>) {
         self.notice = Notice {
             text: text.into(),
@@ -436,10 +445,6 @@ impl ParallelDevApp {
 
     fn handle_action(&mut self, action: UiAction) {
         let result = match action {
-            UiAction::Select(index) => {
-                self.selected = Some(index);
-                Ok(())
-            }
             UiAction::Launch(index, name) => self.launch_named(index, name, None),
             UiAction::Build(index) => self.launch_build(index),
             UiAction::Explorer(index) => self.open_explorer(index),
@@ -456,53 +461,126 @@ impl ParallelDevApp {
             ui.vertical(|ui| {
                 ui.label(
                     RichText::new("ParallelDev")
-                        .size(25.0)
+                        .size(27.0)
                         .strong()
                         .color(Color32::WHITE),
                 );
-                let repository = if self.settings.repository_path.as_os_str().is_empty() {
-                    "Repository is not configured".to_owned()
-                } else {
-                    self.settings.repository_path.display().to_string()
-                };
-                ui.label(RichText::new(repository).color(Color32::from_gray(150)));
+                ui.label(
+                    RichText::new("Parallel workspaces without branch switching").color(TEXT_MUTED),
+                );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("⚙  Settings").clicked() {
+                if quiet_button(ui, "Settings").clicked() {
                     self.open_settings();
                 }
-                if ui.button("↻  Refresh").clicked()
+                if quiet_button(ui, "Refresh").clicked()
                     && let Err(error) = self.refresh()
                 {
                     self.error(error);
                 }
-                if ui.add(egui::Button::new("＋ Environment")).clicked() {
+                if secondary_button(ui, "New environment").clicked() {
                     self.open_create(false);
                 }
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("⚡ Quick Fix").color(Color32::WHITE))
-                            .fill(ACCENT),
-                    )
-                    .clicked()
-                {
+                if primary_button(ui, "Quick fix").clicked() {
                     self.open_create(true);
                 }
             });
         });
+        ui.add_space(16.0);
+        egui::Frame::new()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(10)
+            .inner_margin(12)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("REPOSITORY")
+                            .small()
+                            .strong()
+                            .color(TEXT_MUTED),
+                    );
+                    let repository = if self.settings.repository_path.as_os_str().is_empty() {
+                        "Not configured".to_owned()
+                    } else {
+                        self.settings.repository_path.display().to_string()
+                    };
+                    ui.label(RichText::new(repository).monospace().color(Color32::WHITE));
+                });
+            });
+    }
+
+    fn summary_strip(&self, ui: &mut egui::Ui) {
+        let running = self
+            .worktrees
+            .iter()
+            .filter(|worktree| self.is_running(worktree))
+            .count();
+        egui::Frame::new()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(12)
+            .inner_margin(14)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    metric(ui, &self.worktrees.len().to_string(), "environments");
+                    ui.separator();
+                    metric(ui, &running.to_string(), "running");
+                    ui.separator();
+                    metric(
+                        ui,
+                        &format!("{}:\\", self.settings.virtual_drive_letter),
+                        "virtual drive",
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(&self.settings.default_base_branch)
+                                .monospace()
+                                .color(Color32::WHITE),
+                        );
+                        ui.label(RichText::new("Default base").color(TEXT_MUTED));
+                    });
+                });
+            });
     }
 
     fn environments(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Environments").size(20.0).strong());
+            ui.label(
+                RichText::new(format!("{} total", self.worktrees.len()))
+                    .small()
+                    .color(TEXT_MUTED),
+            );
+        });
+        ui.add_space(8.0);
         if self.worktrees.is_empty() {
-            egui::Frame::group(ui.style()).inner_margin(24).show(ui, |ui| {
-                ui.heading("No repository loaded");
-                ui.label("Open Settings and select the primary Git repository and worktrees directory.");
-                if ui.button("Open Settings").clicked() { self.open_settings(); }
-            });
+            egui::Frame::new()
+                .fill(SURFACE)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(12)
+                .inner_margin(28)
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new("No environments yet").size(20.0).strong());
+                        ui.label(
+                            RichText::new(
+                                "Choose your primary Git repository to load its worktrees.",
+                            )
+                            .color(TEXT_MUTED),
+                        );
+                        ui.add_space(10.0);
+                        if primary_button(ui, "Configure repository").clicked() {
+                            self.open_settings();
+                        }
+                    });
+                });
             return;
         }
         let mut action = None;
+        let scroll_height = (ui.available_height() - 62.0).max(180.0);
         egui::ScrollArea::vertical()
+            .max_height(scroll_height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (index, worktree) in self.worktrees.iter().enumerate() {
@@ -511,8 +589,8 @@ impl ParallelDevApp {
                         index,
                         worktree,
                         index == 0,
-                        self.selected == Some(index),
                         self.is_running(worktree),
+                        self.process_count(worktree),
                         self.settings.virtual_drive_letter,
                     ) {
                         action = Some(next);
@@ -529,29 +607,39 @@ impl ParallelDevApp {
         let color = if self.notice.is_error {
             DANGER
         } else {
-            Color32::from_gray(155)
+            TEXT_MUTED
         };
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("●").color(color));
-            ui.label(RichText::new(&self.notice.text).color(color));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let Some(path) = &self.last_build_log
-                    && ui.small_button("Open build log").clicked()
-                    && let Err(error) = shell_open(path)
-                {
-                    self.error(error);
-                }
-                ui.label(
-                    RichText::new(format!(
-                        "Logs: {}",
-                        logging::executable_directory()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_default()
-                    ))
-                    .color(Color32::from_gray(110)),
-                );
+        let mut open_path = None;
+        egui::Frame::new()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(10)
+            .inner_margin(10)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(if self.notice.is_error { "!" } else { "●" }).color(color),
+                    );
+                    ui.label(RichText::new(&self.notice.text).color(color));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if quiet_button(ui, "Logs folder").clicked()
+                            && let Ok(path) = logging::executable_directory()
+                        {
+                            open_path = Some(path);
+                        }
+                        if let Some(path) = &self.last_build_log
+                            && quiet_button(ui, "Build log").clicked()
+                        {
+                            open_path = Some(path.clone());
+                        }
+                    });
+                });
             });
-        });
+        if let Some(path) = open_path
+            && let Err(error) = shell_open(&path)
+        {
+            self.error(error);
+        }
     }
 
     fn settings_window(&mut self, context: &egui::Context) {
@@ -565,48 +653,112 @@ impl ParallelDevApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(760.0)
-            .max_height(680.0)
+            .default_width(860.0)
+            .min_width(760.0)
+            .max_height(720.0)
             .show(context, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("Repository");
-                    folder_field(ui, "Repository path", &mut form.repository);
-                    folder_field(ui, "Worktrees root", &mut form.worktrees_root);
-                    ui.horizontal(|ui| {
-                        ui.label("Virtual drive");
-                        ui.add_sized(
-                            [50.0, 24.0],
-                            egui::TextEdit::singleline(&mut form.drive_letter).char_limit(1),
+                ui.label(RichText::new("Configure ParallelDev").size(22.0).strong());
+                ui.label(
+                    RichText::new("Machine-specific paths are stored only on this computer.")
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(165.0);
+                        settings_nav_button(
+                            ui,
+                            &mut self.settings_section,
+                            SettingsSection::Workspace,
+                            "Workspace",
+                            "Repository and Git",
                         );
-                        ui.label("Default base branch");
-                        ui.text_edit_singleline(&mut form.base_branch);
+                        settings_nav_button(
+                            ui,
+                            &mut self.settings_section,
+                            SettingsSection::Applications,
+                            "Applications",
+                            "Editors and terminal",
+                        );
+                        settings_nav_button(
+                            ui,
+                            &mut self.settings_section,
+                            SettingsSection::Build,
+                            "Build",
+                            "Command and output",
+                        );
                     });
-                    file_field(ui, "Git executable", &mut form.git);
                     ui.separator();
-                    ui.heading("Applications");
-                    file_field(ui, "Delphi executable", &mut form.delphi);
-                    text_field(ui, "Delphi arguments", &mut form.delphi_arguments);
-                    file_field(ui, "VS Code / Insiders", &mut form.vscode);
-                    file_field(ui, "Terminal executable", &mut form.terminal);
-                    ui.separator();
-                    ui.heading("Build");
-                    file_field(ui, "Build command", &mut form.build_command);
-                    text_field(ui, "Build arguments", &mut form.build_arguments);
-                    folder_field(ui, "Working directory", &mut form.build_directory);
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.set_min_width(620.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings-content")
+                            .max_height(455.0)
+                            .show(ui, |ui| match self.settings_section {
+                                SettingsSection::Workspace => {
+                                    section_intro(
+                                        ui,
+                                        "Workspace",
+                                        "Select the primary checkout and where additional worktrees are created.",
+                                    );
+                                    folder_field(ui, "Repository", &mut form.repository);
+                                    folder_field(ui, "Worktrees root", &mut form.worktrees_root);
+                                    ui.columns(2, |columns| {
+                                        text_field(
+                                            &mut columns[0],
+                                            "Virtual drive letter",
+                                            &mut form.drive_letter,
+                                        );
+                                        text_field(
+                                            &mut columns[1],
+                                            "Default base branch",
+                                            &mut form.base_branch,
+                                        );
+                                    });
+                                    file_field(ui, "Git executable", &mut form.git);
+                                }
+                                SettingsSection::Applications => {
+                                    section_intro(
+                                        ui,
+                                        "Applications",
+                                        "Programs launched inside the selected isolated environment.",
+                                    );
+                                    file_field(ui, "Delphi executable", &mut form.delphi);
+                                    text_field(ui, "Delphi arguments", &mut form.delphi_arguments);
+                                    file_field(ui, "VS Code / Insiders", &mut form.vscode);
+                                    file_field(ui, "Terminal executable", &mut form.terminal);
+                                }
+                                SettingsSection::Build => {
+                                    section_intro(
+                                        ui,
+                                        "Build",
+                                        "The command runs inside the environment and writes a log beside ParallelDev.exe.",
+                                    );
+                                    file_field(ui, "Build command", &mut form.build_command);
+                                    text_field(ui, "Arguments", &mut form.build_arguments);
+                                    folder_field(
+                                        ui,
+                                        "Working directory",
+                                        &mut form.build_directory,
+                                    );
+                                }
+                            });
+                    });
                 });
+                ui.add_space(8.0);
                 ui.separator();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(egui::Button::new("Save").fill(ACCENT)).clicked() {
+                    if primary_button(ui, "Save changes").clicked() {
                         save = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if quiet_button(ui, "Cancel").clicked() {
                         cancel = true;
                     }
-                    ui.label(
-                        RichText::new(format!("Stored in {}", self.settings_path.display()))
-                            .small()
-                            .color(Color32::from_gray(120)),
-                    );
+                    ui.label(RichText::new("Settings file").small().color(TEXT_MUTED))
+                        .on_hover_text(self.settings_path.display().to_string());
                 });
             });
         if cancel {
@@ -637,18 +789,28 @@ impl ParallelDevApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(600.0)
+            .default_width(640.0)
             .show(context, |ui| {
+                let subtitle = if form.lock_mode {
+                    "Create an isolated bugfix workspace without touching your current branch."
+                } else {
+                    "Attach an existing branch or create a new isolated workspace."
+                };
+                ui.label(RichText::new(form.title).size(22.0).strong());
+                ui.label(RichText::new(subtitle).color(TEXT_MUTED));
+                ui.add_space(12.0);
                 if !form.lock_mode {
+                    ui.label(
+                        RichText::new("BRANCH MODE")
+                            .small()
+                            .strong()
+                            .color(TEXT_MUTED),
+                    );
                     ui.horizontal(|ui| {
-                        ui.label("Mode");
-                        ui.selectable_value(
-                            &mut form.mode,
-                            CreateMode::Existing,
-                            "Existing branch",
-                        );
-                        ui.selectable_value(&mut form.mode, CreateMode::New, "New branch");
+                        ui.selectable_value(&mut form.mode, CreateMode::Existing, "Use existing");
+                        ui.selectable_value(&mut form.mode, CreateMode::New, "Create new");
                     });
+                    ui.add_space(6.0);
                 }
                 let before = form.branch.clone();
                 text_field(ui, "Branch", &mut form.branch);
@@ -660,32 +822,59 @@ impl ParallelDevApp {
                 if form.mode == CreateMode::New {
                     text_field(ui, "Base branch", &mut form.base);
                 }
+                ui.label(
+                    RichText::new("Worktree folder")
+                        .small()
+                        .strong()
+                        .color(TEXT_MUTED),
+                );
                 ui.horizontal(|ui| {
-                    ui.label("Worktree");
+                    let field_width = (ui.available_width() - 96.0).max(220.0);
                     let changed = ui
-                        .add_sized([390.0, 24.0], egui::TextEdit::singleline(&mut form.path))
+                        .add_sized(
+                            [field_width, 30.0],
+                            egui::TextEdit::singleline(&mut form.path),
+                        )
                         .changed();
                     if changed {
                         form.path_auto = false;
                     }
-                    if ui.button("Browse…").clicked()
+                    if secondary_button(ui, "Browse").clicked()
                         && let Some(path) = pick_folder(&form.path)
                     {
                         form.path = path.display().to_string();
                         form.path_auto = false;
                     }
                 });
-                ui.checkbox(&mut form.start_immediately, "Start immediately");
-                ui.add_enabled_ui(form.start_immediately, |ui| {
-                    ui.checkbox(&mut form.open_delphi, "Open Delphi");
-                });
-                ui.add_space(8.0);
+                ui.add_space(10.0);
+                egui::Frame::new()
+                    .fill(SURFACE)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(10)
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.checkbox(&mut form.start_immediately, "Start environment immediately");
+                        ui.add_enabled_ui(form.start_immediately, |ui| {
+                            ui.checkbox(&mut form.open_delphi, "Open Delphi after creation");
+                        });
+                    });
+                ui.add_space(10.0);
+                if form.lock_mode {
+                    ui.label(
+                        RichText::new(format!(
+                            "The new branch will start from {}.",
+                            form.base.trim()
+                        ))
+                        .small()
+                        .color(TEXT_MUTED),
+                    );
+                }
                 ui.separator();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(egui::Button::new("Create").fill(ACCENT)).clicked() {
+                    if primary_button(ui, "Create environment").clicked() {
                         create = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if quiet_button(ui, "Cancel").clicked() {
                         cancel = true;
                     }
                 });
@@ -739,13 +928,19 @@ impl eframe::App for ParallelDevApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.clean_runtimes();
         ui.ctx().request_repaint_after(Duration::from_secs(1));
-        self.top_bar(ui);
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(8.0);
-        self.environments(ui);
-        ui.separator();
-        self.footer(ui);
+        ui.set_min_size(ui.available_size());
+        egui::Frame::new()
+            .fill(BACKGROUND)
+            .inner_margin(22)
+            .show(ui, |ui| {
+                self.top_bar(ui);
+                ui.add_space(12.0);
+                self.summary_strip(ui);
+                ui.add_space(18.0);
+                self.environments(ui);
+                ui.add_space(8.0);
+                self.footer(ui);
+            });
         let context = ui.ctx().clone();
         self.settings_window(&context);
         self.create_window(&context);
@@ -758,101 +953,122 @@ fn environment_card(
     index: usize,
     worktree: &GitWorktree,
     primary: bool,
-    selected: bool,
     running: bool,
+    process_count: usize,
     drive_letter: char,
 ) -> Option<UiAction> {
     let mut action = None;
-    let fill = if selected { CARD_SELECTED } else { CARD };
-    let stroke = if selected {
-        Stroke::new(1.5, ACCENT)
-    } else {
-        Stroke::new(1.0, Color32::from_gray(55))
-    };
     egui::Frame::new()
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(10)
-        .inner_margin(16)
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(12)
+        .inner_margin(18)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let branch = worktree.branch_name().unwrap_or("Detached HEAD");
-                if ui
-                    .add(egui::Button::selectable(
-                        selected,
-                        RichText::new(branch).size(18.0).strong(),
-                    ))
-                    .clicked()
-                {
-                    action = Some(UiAction::Select(index));
-                }
-                ui.label(
-                    RichText::new(if primary { "PRIMARY" } else { "WORKTREE" })
-                        .small()
-                        .color(if primary {
-                            ACCENT
-                        } else {
-                            Color32::from_gray(140)
-                        }),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        let branch = worktree.branch_name().unwrap_or("Detached HEAD");
+                        ui.label(RichText::new(branch).size(19.0).strong());
+                        badge(
+                            ui,
+                            if primary { "PRIMARY" } else { "WORKTREE" },
+                            if primary { ACCENT } else { TEXT_MUTED },
+                        );
+                    });
                     ui.label(
-                        RichText::new(if running {
-                            "●  Running"
-                        } else {
-                            "○  Stopped"
-                        })
-                        .color(if running {
-                            SUCCESS
-                        } else {
-                            Color32::from_gray(150)
-                        }),
+                        RichText::new(worktree.path.display().to_string())
+                            .monospace()
+                            .color(TEXT_MUTED),
                     );
                 });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    status_badge(ui, running, process_count);
+                });
             });
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!(
-                    "{}:\\  →  {}",
-                    drive_letter.to_ascii_uppercase(),
-                    worktree.path.display()
-                ))
-                .monospace()
-                .color(Color32::from_gray(175)),
-            );
+            ui.add_space(10.0);
+            egui::Frame::new()
+                .fill(SURFACE_RAISED)
+                .corner_radius(8)
+                .inner_margin(10)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("MAPPED DRIVE")
+                                .small()
+                                .strong()
+                                .color(TEXT_MUTED),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{}:\\  ->  {}",
+                                drive_letter.to_ascii_uppercase(),
+                                worktree.path.display()
+                            ))
+                            .monospace()
+                            .color(Color32::WHITE),
+                        );
+                    });
+                });
             if worktree.is_locked {
-                ui.label(RichText::new("Locked by Git").color(WARNING));
+                ui.add_space(6.0);
+                ui.label(RichText::new("Git reports this worktree as locked").color(WARNING));
             }
             if let Some(reason) = &worktree.prunable_reason {
                 ui.label(RichText::new(reason).color(WARNING));
             }
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Delphi").clicked() {
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("OPEN WITH")
+                        .small()
+                        .strong()
+                        .color(TEXT_MUTED),
+                );
+                if tool_button(ui, "Delphi").clicked() {
                     action = Some(UiAction::Launch(index, "Delphi"));
                 }
-                if ui.button("VS Code").clicked() {
+                if tool_button(ui, "VS Code").clicked() {
                     action = Some(UiAction::Launch(index, "VS Code"));
                 }
-                if ui.button("Terminal").clicked() {
+                if tool_button(ui, "Terminal").clicked() {
                     action = Some(UiAction::Launch(index, "Terminal"));
                 }
-                if ui.button("Build").clicked() {
+                if tool_button(ui, "Build").clicked() {
                     action = Some(UiAction::Build(index));
                 }
-                if ui.button("Explorer").clicked() {
-                    action = Some(UiAction::Explorer(index));
-                }
-                ui.add_space(10.0);
-                if running && ui.button(RichText::new("Stop").color(WARNING)).clicked() {
-                    action = Some(UiAction::Stop(index));
-                }
-                if !primary
-                    && !running
-                    && ui.button(RichText::new("Remove").color(DANGER)).clicked()
-                {
-                    action = Some(UiAction::Remove(index));
-                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.menu_button(RichText::new("More").color(TEXT_MUTED), |ui| {
+                        if ui.button("Open folder").clicked() {
+                            action = Some(UiAction::Explorer(index));
+                            ui.close();
+                        }
+                        if running
+                            && ui
+                                .button(RichText::new("Stop environment").color(WARNING))
+                                .clicked()
+                        {
+                            action = Some(UiAction::Stop(index));
+                            ui.close();
+                        }
+                        if !primary
+                            && !running
+                            && ui
+                                .button(RichText::new("Remove worktree").color(DANGER))
+                                .clicked()
+                        {
+                            action = Some(UiAction::Remove(index));
+                            ui.close();
+                        }
+                    });
+                    if running && warning_button(ui, "Stop").clicked() {
+                        action = Some(UiAction::Stop(index));
+                    }
+                    if !primary && !running && danger_button(ui, "Remove").clicked() {
+                        action = Some(UiAction::Remove(index));
+                    }
+                });
             });
         });
     action
@@ -920,46 +1136,194 @@ impl SettingsForm {
 
 fn configure_theme(context: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = Color32::from_rgb(17, 20, 27);
-    visuals.window_fill = Color32::from_rgb(24, 28, 37);
+    visuals.panel_fill = BACKGROUND;
+    visuals.window_fill = SURFACE;
+    visuals.extreme_bg_color = Color32::from_rgb(17, 20, 29);
+    visuals.faint_bg_color = SURFACE_RAISED;
+    visuals.window_stroke = Stroke::new(1.0, BORDER);
     visuals.selection.bg_fill = ACCENT;
     visuals.hyperlink_color = ACCENT;
+    visuals.widgets.inactive.bg_fill = SURFACE_RAISED;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(38, 44, 59);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_HOVER);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(45, 51, 70);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
     context.set_visuals(visuals);
     context.style_mut_of(egui::Theme::Dark, |style| {
-        style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-        style.spacing.button_padding = Vec2::new(12.0, 7.0);
+        style.spacing.item_spacing = Vec2::new(10.0, 8.0);
+        style.spacing.button_padding = Vec2::new(14.0, 8.0);
+        style.spacing.interact_size.y = 32.0;
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
     });
 }
 
 fn text_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
-    ui.horizontal(|ui| {
-        ui.add_sized([155.0, 24.0], egui::Label::new(label));
-        ui.add_sized([520.0, 24.0], egui::TextEdit::singleline(value));
-    });
+    field_label(ui, label);
+    ui.add_sized(
+        [ui.available_width(), 30.0],
+        egui::TextEdit::singleline(value),
+    );
+    ui.add_space(4.0);
 }
 
 fn file_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
+    field_label(ui, label);
     ui.horizontal(|ui| {
-        ui.add_sized([155.0, 24.0], egui::Label::new(label));
-        ui.add_sized([430.0, 24.0], egui::TextEdit::singleline(value));
-        if ui.button("Browse…").clicked()
+        let field_width = (ui.available_width() - 90.0).max(220.0);
+        ui.add_sized([field_width, 30.0], egui::TextEdit::singleline(value));
+        if secondary_button(ui, "Browse").clicked()
             && let Some(path) = pick_file(value)
         {
             *value = path.display().to_string();
         }
     });
+    ui.add_space(4.0);
 }
 
 fn folder_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
+    field_label(ui, label);
     ui.horizontal(|ui| {
-        ui.add_sized([155.0, 24.0], egui::Label::new(label));
-        ui.add_sized([430.0, 24.0], egui::TextEdit::singleline(value));
-        if ui.button("Browse…").clicked()
+        let field_width = (ui.available_width() - 90.0).max(220.0);
+        ui.add_sized([field_width, 30.0], egui::TextEdit::singleline(value));
+        if secondary_button(ui, "Browse").clicked()
             && let Some(path) = pick_folder(value)
         {
             *value = path.display().to_string();
         }
     });
+    ui.add_space(4.0);
+}
+
+fn field_label(ui: &mut egui::Ui, label: &str) {
+    ui.label(RichText::new(label).small().strong().color(TEXT_MUTED));
+}
+
+fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).strong().color(Color32::WHITE))
+            .fill(ACCENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(8)
+            .min_size(Vec2::new(108.0, 34.0)),
+    )
+}
+
+fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).color(Color32::WHITE))
+            .fill(SURFACE_RAISED)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(8)
+            .min_size(Vec2::new(78.0, 32.0)),
+    )
+}
+
+fn quiet_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).color(TEXT_MUTED))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(8),
+    )
+}
+
+fn tool_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).color(Color32::WHITE))
+            .fill(SURFACE_RAISED)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(7)
+            .min_size(Vec2::new(72.0, 30.0)),
+    )
+}
+
+fn warning_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).strong().color(WARNING))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0, WARNING))
+            .corner_radius(7),
+    )
+}
+
+fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).strong().color(DANGER))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0, DANGER))
+            .corner_radius(7),
+    )
+}
+
+fn metric(ui: &mut egui::Ui, value: &str, label: &str) {
+    ui.vertical(|ui| {
+        ui.label(
+            RichText::new(value)
+                .size(18.0)
+                .strong()
+                .color(Color32::WHITE),
+        );
+        ui.label(RichText::new(label).small().color(TEXT_MUTED));
+    });
+}
+
+fn badge(ui: &mut egui::Ui, label: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.15))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.55)))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(7, 3))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).small().strong().color(color));
+        });
+}
+
+fn status_badge(ui: &mut egui::Ui, running: bool, process_count: usize) {
+    let (label, color) = if running {
+        (
+            format!(
+                "Running · {process_count} process{}",
+                if process_count == 1 { "" } else { "es" }
+            ),
+            SUCCESS,
+        )
+    } else {
+        ("Stopped".to_owned(), TEXT_MUTED)
+    };
+    badge(ui, &label, color);
+}
+
+fn settings_nav_button(
+    ui: &mut egui::Ui,
+    current: &mut SettingsSection,
+    section: SettingsSection,
+    title: &str,
+    description: &str,
+) {
+    let selected = *current == section;
+    if ui
+        .add_sized(
+            [160.0, 34.0],
+            egui::Button::selectable(selected, RichText::new(title).strong()),
+        )
+        .clicked()
+    {
+        *current = section;
+    }
+    ui.label(RichText::new(description).small().color(TEXT_MUTED));
+    ui.add_space(8.0);
+}
+
+fn section_intro(ui: &mut egui::Ui, title: &str, description: &str) {
+    ui.label(RichText::new(title).size(19.0).strong());
+    ui.label(RichText::new(description).color(TEXT_MUTED));
+    ui.add_space(12.0);
 }
 
 fn pick_file(current: &str) -> Option<PathBuf> {

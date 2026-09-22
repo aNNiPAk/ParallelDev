@@ -34,7 +34,7 @@ artifacts\rust\ParallelDev.exe
 
 ## UI
 
-The egui main window presents each checkout as a responsive environment card with branch, kind, status, mapping, and contextual actions. It provides Quick Fix, new/existing branch environment creation, refresh, settings, Delphi, VS Code, Terminal, Build, Explorer, Stop, and Remove actions.
+The egui main window uses a compact workspace dashboard: repository and runtime summary, clear environment cards, focused launch actions, and a separate menu for less common operations. Quick Fix is the primary workflow, while settings are split into Workspace, Applications, and Build sections.
 
 Settings uses native folder pickers for repository/worktree/build directories and native file pickers for Git, Delphi, VS Code, Terminal, and Build executables. VS Code is started with a worktree-specific `--user-data-dir`; Explorer intentionally opens the physical worktree path.
 
