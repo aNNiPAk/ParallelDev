@@ -22,7 +22,11 @@ impl Display for GitError {
         if let Some(code) = self.exit_code {
             write!(formatter, " (exit {code})")?;
         }
-        let detail = self.stderr.trim();
+        let detail = if self.stderr.trim().is_empty() {
+            self.stdout.trim()
+        } else {
+            self.stderr.trim()
+        };
         if !detail.is_empty() {
             write!(formatter, ": {detail}")?;
         }

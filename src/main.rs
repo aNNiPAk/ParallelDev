@@ -5,6 +5,7 @@ mod git;
 mod logging;
 mod model;
 mod settings;
+mod ui;
 mod verification;
 mod win;
 
@@ -42,5 +43,9 @@ fn main() {
         return;
     }
     logging::write("Information", "Application", "ParallelDev Rust startup");
-    println!("ParallelDev Rust core initialized. Win32 UI is being migrated.");
+    if let Err(error) = ui::run() {
+        logging::write("Critical", "Application", error.to_string());
+        eprintln!("ParallelDev failed: {error}");
+        std::process::exit(1);
+    }
 }

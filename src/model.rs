@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[allow(dead_code)]
 pub enum EnvironmentStatus {
     #[default]
     Stopped,
@@ -21,7 +22,7 @@ pub struct DevelopmentEnvironment {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(default)]
+#[serde(default, rename_all = "PascalCase")]
 pub struct ApplicationProfile {
     pub name: String,
     pub executable_path: PathBuf,
@@ -30,7 +31,7 @@ pub struct ApplicationProfile {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(default)]
+#[serde(default, rename_all = "PascalCase")]
 pub struct BuildProfile {
     pub command: String,
     pub arguments: String,
@@ -38,7 +39,7 @@ pub struct BuildProfile {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(default)]
+#[serde(default, rename_all = "PascalCase")]
 pub struct AppSettings {
     pub repository_path: PathBuf,
     pub worktrees_root: PathBuf,
@@ -59,6 +60,26 @@ impl Default for AppSettings {
             git_executable: PathBuf::from("git.exe"),
             applications: Vec::new(),
             build: BuildProfile::default(),
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn application(&self, name: &str) -> Option<&ApplicationProfile> {
+        self.applications
+            .iter()
+            .find(|profile| profile.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn set_application(&mut self, profile: ApplicationProfile) {
+        if let Some(existing) = self
+            .applications
+            .iter_mut()
+            .find(|item| item.name.eq_ignore_ascii_case(&profile.name))
+        {
+            *existing = profile;
+        } else {
+            self.applications.push(profile);
         }
     }
 }

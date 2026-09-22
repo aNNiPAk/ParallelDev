@@ -7,3 +7,6 @@
 .serena/
 artifacts/
 target/
+.tools/
+.xwin/
+.xwin-cache/
