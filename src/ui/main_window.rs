@@ -954,7 +954,7 @@ impl ParallelDevApp {
                                     field_label(ui, "Shared dependency files");
                                     ui.label(
                                         RichText::new(
-                                            "Individual files use NTFS hard links. The checkout and worktree must be on the same volume.",
+                                            "The picker offers runtime-library and all-file filters. Files use hard links and require the same volume.",
                                         )
                                         .size(12.0)
                                         .color(TEXT_MUTED),
@@ -1684,7 +1684,9 @@ fn pick_folder_from(repository: &str) -> Option<PathBuf> {
 }
 
 fn pick_shared_file(repository: &str) -> Option<PathBuf> {
-    let mut dialog = FileDialog::new();
+    let mut dialog = FileDialog::new()
+        .add_filter("Runtime libraries", &["dll", "bpl", "ocx", "tlb"])
+        .add_filter("All files", &["*"]);
     let repository = Path::new(repository);
     if repository.is_dir() {
         dialog = dialog.set_directory(repository);
