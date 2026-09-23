@@ -1,4 +1,4 @@
-use crate::model::AppSettings;
+use crate::model::{AppSettings, CommandAction, CommandActionKind};
 use std::error::Error;
 use std::fs;
 use std::io;
@@ -24,19 +24,35 @@ pub fn load(path: &Path) -> SettingsResult<AppSettings> {
         return Ok(AppSettings::default());
     }
     let json = fs::read_to_string(path)?;
-    let settings = serde_json::from_str(&json)?;
+    let document: serde_json::Value = serde_json::from_str(&json)?;
+    let has_actions = document.get("Actions").is_some();
+    let mut settings: AppSettings = serde_json::from_value(document)?;
+    if !has_actions {
+        settings.actions = vec![CommandAction {
+            id: "build-default".to_owned(),
+            name: "Build".to_owned(),
+            kind: CommandActionKind::Build,
+            command: settings.build.command.clone(),
+            arguments: settings.build.arguments.clone(),
+            working_directory: settings.build.working_directory.clone(),
+            pinned: true,
+            npm_script: None,
+        }];
+    }
     validate(&settings)?;
     Ok(settings)
 }
 
 pub fn save(path: &Path, settings: &AppSettings) -> SettingsResult<()> {
-    validate(settings)?;
+    let mut settings = settings.clone();
+    sync_legacy_build(&mut settings);
+    validate(&settings)?;
     let parent = path
         .parent()
         .ok_or("settings path has no parent directory")?;
     fs::create_dir_all(parent)?;
     let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, serde_json::to_vec_pretty(settings)?)?;
+    fs::write(&temporary, serde_json::to_vec_pretty(&settings)?)?;
     let temporary_wide = wide(&temporary);
     let path_wide = wide(path);
     // SAFETY: both paths are live, nul-terminated UTF-16 buffers. MoveFileExW provides
@@ -56,6 +72,19 @@ pub fn save(path: &Path, settings: &AppSettings) -> SettingsResult<()> {
     Ok(())
 }
 
+fn sync_legacy_build(settings: &mut AppSettings) {
+    let first_build = settings
+        .actions
+        .iter()
+        .find(|action| action.kind == CommandActionKind::Build);
+    settings.build =
+        first_build.map_or_else(Default::default, |action| crate::model::BuildProfile {
+            command: action.command.clone(),
+            arguments: action.arguments.clone(),
+            working_directory: action.working_directory.clone(),
+        });
+}
+
 pub fn validate(settings: &AppSettings) -> SettingsResult<()> {
     if !settings.virtual_drive_letter.is_ascii_alphabetic() {
         return Err("virtual drive letter must be A-Z".into());
@@ -65,6 +94,21 @@ pub fn validate(settings: &AppSettings) -> SettingsResult<()> {
     }
     if settings.git_executable.as_os_str().is_empty() {
         return Err("Git executable is required".into());
+    }
+    let mut action_ids = std::collections::HashSet::new();
+    for action in &settings.actions {
+        if action.id.trim().is_empty() || !action_ids.insert(&action.id) {
+            return Err("command actions must have unique, non-empty IDs".into());
+        }
+        if action.name.trim().is_empty() {
+            return Err("command action name is required".into());
+        }
+        if action.npm_script.is_none()
+            && action.command.trim().is_empty()
+            && action.id != "build-default"
+        {
+            return Err(format!("command is required for action {}", action.name).into());
+        }
     }
     for directory in &settings.shared_directories {
         validate_relative_shared_path(directory)?;
@@ -181,5 +225,65 @@ mod tests {
 
         assert!(settings.shared_files.is_empty());
         assert_eq!(settings.shared_directories, ["node_modules"]);
+    }
+
+    #[test]
+    fn legacy_build_settings_migrate_to_first_build_action() {
+        let root =
+            std::env::temp_dir().join(format!("ParallelDev-Legacy-Build-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.json");
+        fs::write(
+            &path,
+            r#"{"Build":{"Command":"R:\\Build\\build.cmd","Arguments":"--fast","WorkingDirectory":"R:\\"}}"#,
+        )
+        .unwrap();
+
+        let settings = load(&path).unwrap();
+        assert_eq!(settings.actions.len(), 1);
+        assert_eq!(settings.actions[0].kind, CommandActionKind::Build);
+        assert_eq!(settings.actions[0].command, r"R:\Build\build.cmd");
+        assert_eq!(settings.actions[0].arguments, "--fast");
+        assert_eq!(settings.actions[0].working_directory, r"R:\");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn multiple_actions_round_trip_without_losing_pin_order_or_npm_script() {
+        let root = std::env::temp_dir().join(format!(
+            "ParallelDev-Multiple-Actions-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.json");
+        let expected = AppSettings {
+            actions: vec![
+                CommandAction {
+                    id: "client-build".to_owned(),
+                    name: "Client Build".to_owned(),
+                    kind: CommandActionKind::Build,
+                    command: r"R:\Build\build.cmd".to_owned(),
+                    arguments: "--fast".to_owned(),
+                    working_directory: r"R:\".to_owned(),
+                    pinned: true,
+                    npm_script: None,
+                },
+                CommandAction {
+                    id: "client-test".to_owned(),
+                    name: "test:unit".to_owned(),
+                    kind: CommandActionKind::Script,
+                    command: String::new(),
+                    arguments: String::new(),
+                    working_directory: r"R:\Client".to_owned(),
+                    pinned: false,
+                    npm_script: Some("test:unit".to_owned()),
+                },
+            ],
+            ..AppSettings::default()
+        };
+        save(&path, &expected).unwrap();
+        assert_eq!(load(&path).unwrap().actions, expected.actions);
+        fs::remove_dir_all(root).unwrap();
     }
 }

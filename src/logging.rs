@@ -48,16 +48,35 @@ pub fn write(level: &str, category: &str, message: impl AsRef<str>) {
     }
 }
 
-pub fn build_log_path() -> io::Result<PathBuf> {
+pub fn action_log_path(name: &str) -> io::Result<PathBuf> {
+    static NEXT_LOG_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let now = local_time();
+    let log_id = NEXT_LOG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let safe_name: String = name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+                character
+            } else {
+                '-'
+            }
+        })
+        .take(48)
+        .collect();
     Ok(executable_directory()?.join(format!(
-        "Build-{:04}{:02}{:02}-{:02}{:02}{:02}-{}.log",
+        "{}-{:04}{:02}{:02}-{:02}{:02}{:02}.{:03}-{}-{log_id}.log",
+        if safe_name.is_empty() {
+            "Action"
+        } else {
+            &safe_name
+        },
         now.wYear,
         now.wMonth,
         now.wDay,
         now.wHour,
         now.wMinute,
         now.wSecond,
+        now.wMilliseconds,
         std::process::id()
     )))
 }

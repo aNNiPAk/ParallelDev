@@ -1,3 +1,5 @@
+use crate::action_state::{ActionRunResult, ActionRunStatus, ActionStateStore};
+use crate::actions;
 use crate::environment::{
     ControlledProcess, ProcessLauncher, create_shared_directory_junctions,
     create_shared_file_hardlinks, has_shared_directory_junctions, has_shared_file_hardlinks,
@@ -7,7 +9,8 @@ use crate::environment::{
 use crate::git::{GitRunner, WorktreeService, default_worktree_path};
 use crate::logging;
 use crate::model::{
-    AppSettings, ApplicationProfile, DevelopmentEnvironment, EnvironmentStatus, GitWorktree,
+    AppSettings, ApplicationProfile, CommandAction, CommandActionKind, DevelopmentEnvironment,
+    EnvironmentStatus, GitWorktree,
 };
 use crate::settings;
 use crate::win::{quote_argument, wide};
@@ -16,11 +19,12 @@ use rfd::FileDialog;
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-type AnyResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+pub(crate) type AnyResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 const BACKGROUND: Color32 = Color32::from_rgb(15, 18, 24);
 const SURFACE: Color32 = Color32::from_rgb(24, 29, 39);
@@ -55,9 +59,17 @@ pub fn run() -> AnyResult<()> {
 
 struct ParallelDevApp {
     settings_path: PathBuf,
+    action_state_path: PathBuf,
     settings: AppSettings,
     worktrees: Vec<GitWorktree>,
-    runtimes: HashMap<String, Vec<ControlledProcess>>,
+    runtimes: HashMap<String, Vec<RuntimeProcess>>,
+    action_states: ActionStateStore,
+    git_statuses: HashMap<String, Result<usize, String>>,
+    git_status_tx: mpsc::Sender<(String, Result<usize, String>)>,
+    git_status_rx: Receiver<(String, Result<usize, String>)>,
+    git_scan_in_flight: bool,
+    git_scan_requested: bool,
+    last_git_scan: Instant,
     notice: Notice,
     settings_form: Option<SettingsForm>,
     settings_section: SettingsSection,
@@ -65,7 +77,19 @@ struct ParallelDevApp {
     shared_paths_dialog: Option<usize>,
     relink_file_confirmation: Option<(usize, String)>,
     force_stop: Option<usize>,
-    last_build_log: Option<PathBuf>,
+    last_action_log: Option<PathBuf>,
+}
+
+struct RuntimeProcess {
+    process: ControlledProcess,
+    action_run: Option<ActiveActionRun>,
+}
+
+struct ActiveActionRun {
+    action_id: String,
+    action: CommandAction,
+    run_id: u64,
+    started: Instant,
 }
 
 #[derive(Default)]
@@ -84,7 +108,7 @@ enum CreateMode {
 enum SettingsSection {
     Workspace,
     Applications,
-    Build,
+    Actions,
 }
 
 #[derive(Clone)]
@@ -115,14 +139,16 @@ struct SettingsForm {
     delphi_arguments: String,
     vscode: String,
     terminal: String,
-    build_command: String,
-    build_arguments: String,
-    build_directory: String,
+    actions: Vec<CommandAction>,
+    npm_scripts: Vec<String>,
+    selected_npm_script: String,
+    action_error: Option<String>,
 }
 
 enum UiAction {
     Launch(usize, &'static str),
-    Build(usize),
+    RunAction(usize, String),
+    OpenLog(PathBuf),
     Explorer(usize),
     ManageSharedPaths(usize),
     Stop(usize),
@@ -146,13 +172,19 @@ enum SharedFileState {
     Unavailable,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct CardState {
     primary: bool,
     running: bool,
     process_count: usize,
     has_shared_paths: bool,
     shared_paths_configured: bool,
+    git_changes: Option<Result<usize, String>>,
+    active_builds: usize,
+    latest_build: Option<ActionRunResult>,
+    actions: Vec<CommandAction>,
+    action_results: HashMap<String, ActionRunResult>,
+    shared_summary: (usize, usize, usize),
 }
 
 impl ParallelDevApp {
@@ -160,14 +192,37 @@ impl ParallelDevApp {
         configure_theme(&context.egui_ctx);
         let settings_path =
             settings::default_path().unwrap_or_else(|_| PathBuf::from("settings.json"));
+        let action_state_path = settings_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("action-results.json");
         let mut settings = settings::load(&settings_path).unwrap_or_default();
         apply_runtime_defaults(&mut settings);
         let needs_settings = settings.repository_path.as_os_str().is_empty();
+        let (git_status_tx, git_status_rx) = mpsc::channel();
+        let action_states = match ActionStateStore::load(&action_state_path) {
+            Ok(states) => states,
+            Err(error) => {
+                logging::write("Error", "ActionState", error.to_string());
+                ActionStateStore::default()
+            }
+        };
+        if let Err(error) = action_states.save(&action_state_path) {
+            logging::write("Error", "ActionState", error.to_string());
+        }
         let mut app = Self {
             settings_path,
+            action_state_path,
             settings,
             worktrees: Vec::new(),
             runtimes: HashMap::new(),
+            action_states,
+            git_statuses: HashMap::new(),
+            git_status_tx,
+            git_status_rx,
+            git_scan_in_flight: false,
+            git_scan_requested: false,
+            last_git_scan: Instant::now() - Duration::from_secs(10),
             notice: Notice::default(),
             settings_form: None,
             settings_section: SettingsSection::Workspace,
@@ -175,7 +230,7 @@ impl ParallelDevApp {
             shared_paths_dialog: None,
             relink_file_confirmation: None,
             force_stop: None,
-            last_build_log: None,
+            last_action_log: None,
         };
         if needs_settings {
             app.open_settings();
@@ -197,6 +252,15 @@ impl ParallelDevApp {
         let root = git.repository_root()?;
         let branches = git.local_branches()?;
         self.worktrees = git.worktrees()?;
+        let keys = self
+            .worktrees
+            .iter()
+            .map(|worktree| key(&worktree.path))
+            .collect::<Vec<_>>();
+        if self.action_states.prune(&keys) {
+            self.save_action_states();
+        }
+        self.schedule_git_scan();
         self.info(format!(
             "{version}  ·  {} branches  ·  {} worktrees  ·  {}",
             branches.len(),
@@ -204,6 +268,36 @@ impl ParallelDevApp {
             root.display()
         ));
         Ok(())
+    }
+
+    fn schedule_git_scan(&mut self) {
+        if self.git_scan_in_flight {
+            self.git_scan_requested = true;
+            return;
+        }
+        if self.worktrees.is_empty() {
+            return;
+        }
+        self.git_scan_requested = false;
+        let settings = self.settings.clone();
+        let worktrees = self
+            .worktrees
+            .iter()
+            .map(|worktree| worktree.path.clone())
+            .collect::<Vec<_>>();
+        let sender = self.git_status_tx.clone();
+        self.git_scan_in_flight = true;
+        self.last_git_scan = Instant::now();
+        std::thread::spawn(move || {
+            let git = GitRunner::new(&settings.git_executable, &settings.repository_path);
+            for path in worktrees {
+                let result = git.change_count(&path).map_err(|error| error.to_string());
+                if sender.send((key(&path), result)).is_err() {
+                    break;
+                }
+            }
+            let _ = sender.send((String::new(), Ok(0)));
+        });
     }
 
     fn git(&self) -> GitRunner {
@@ -380,53 +474,62 @@ impl ParallelDevApp {
         let process =
             ProcessLauncher::current_executable()?.launch(&environment, &profile, output)?;
         let process_id = process.process_id();
-        self.runtimes.entry(path_key).or_default().push(process);
+        self.runtimes
+            .entry(path_key)
+            .or_default()
+            .push(RuntimeProcess {
+                process,
+                action_run: None,
+            });
         self.info(format!("Started {name} in process host {process_id}"));
         Ok(())
     }
 
-    fn launch_build(&mut self, index: usize) -> AnyResult<()> {
-        if self.settings.build.command.trim().is_empty() {
-            return Err("Configure Build command in Settings".into());
-        }
-        let command = PathBuf::from(&self.settings.build.command);
-        let extension = command
-            .extension()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default();
-        let profile =
-            if extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat") {
-                ApplicationProfile {
-                    name: "Build".into(),
-                    executable_path: PathBuf::from("cmd.exe"),
-                    arguments: format!(
-                        "/d /s /c \"{} {}\"",
-                        quote_argument(&command).to_string_lossy(),
-                        self.settings.build.arguments
-                    ),
-                    working_directory: self.settings.build.working_directory.clone(),
-                }
-            } else {
-                ApplicationProfile {
-                    name: "Build".into(),
-                    executable_path: command,
-                    arguments: self.settings.build.arguments.clone(),
-                    working_directory: self.settings.build.working_directory.clone(),
-                }
-            };
+    fn launch_action(&mut self, index: usize, action_id: &str) -> AnyResult<()> {
+        let action = self
+            .settings
+            .actions
+            .iter()
+            .find(|action| action.id == action_id)
+            .cloned()
+            .ok_or("Configured action no longer exists")?;
         let environment = self.environment(index)?;
-        let log = logging::build_log_path()?;
+        let profile = action_profile(
+            &action,
+            self.settings.virtual_drive_letter,
+            &environment.worktree_path,
+        )?;
+        let log = logging::action_log_path(&action.name)?;
         let process = ProcessLauncher::current_executable()?.launch(
             &environment,
             &profile,
             Some(log.clone()),
         )?;
+        let run_id = next_action_run_id();
+        let started_at_ms = unix_time_ms();
+        let worktree_key = key(&environment.worktree_path);
+        self.action_states.record_running(
+            &worktree_key,
+            &action,
+            run_id,
+            started_at_ms,
+            log.clone(),
+        );
+        self.save_action_states();
         self.runtimes
-            .entry(key(&environment.worktree_path))
+            .entry(worktree_key)
             .or_default()
-            .push(process);
-        self.last_build_log = Some(log.clone());
-        self.info(format!("Build started · {}", log.display()));
+            .push(RuntimeProcess {
+                process,
+                action_run: Some(ActiveActionRun {
+                    action_id: action.id.clone(),
+                    action: action.clone(),
+                    run_id,
+                    started: Instant::now(),
+                }),
+            });
+        self.last_action_log = Some(log.clone());
+        self.info(format!("{} started · {}", action.name, log.display()));
         Ok(())
     }
 
@@ -450,7 +553,7 @@ impl ParallelDevApp {
         };
         let mut remains = false;
         for process in processes {
-            remains |= !process.request_stop(Duration::from_secs(3))?;
+            remains |= !process.process.request_stop(Duration::from_secs(3))?;
         }
         if remains {
             self.force_stop = Some(index);
@@ -468,7 +571,7 @@ impl ParallelDevApp {
             .ok_or("Environment no longer exists")?;
         if let Some(processes) = self.runtimes.get(&key(&worktree.path)) {
             for process in processes {
-                process.force_stop()?;
+                process.process.force_stop()?;
             }
         }
         self.clean_runtimes();
@@ -553,16 +656,61 @@ impl ParallelDevApp {
     }
 
     fn clean_runtimes(&mut self) {
-        for processes in self.runtimes.values_mut() {
-            processes.retain(|process| !process.has_exited().unwrap_or(true));
+        while let Ok((path, result)) = self.git_status_rx.try_recv() {
+            if path.is_empty() {
+                self.git_scan_in_flight = false;
+                if self.git_scan_requested {
+                    self.schedule_git_scan();
+                }
+            } else {
+                self.git_statuses.insert(path, result);
+            }
+        }
+        if self.last_git_scan.elapsed() >= Duration::from_secs(10) {
+            self.schedule_git_scan();
+        }
+        let mut completed = Vec::new();
+        for (worktree, processes) in &mut self.runtimes {
+            processes.retain(|runtime| match runtime.process.has_exited() {
+                Ok(false) => true,
+                Ok(true) | Err(_) => {
+                    if let Some(run) = &runtime.action_run {
+                        let exit_code = runtime.process.wait().unwrap_or(1) as i32;
+                        completed.push((
+                            worktree.clone(),
+                            run.action_id.clone(),
+                            run.run_id,
+                            exit_code,
+                            run.started.elapsed().as_millis() as u64,
+                        ));
+                    }
+                    false
+                }
+            });
         }
         self.runtimes.retain(|_, processes| !processes.is_empty());
+        for (worktree, action_id, run_id, exit_code, duration_ms) in completed {
+            self.action_states.record_finished(
+                &worktree,
+                &action_id,
+                run_id,
+                exit_code,
+                duration_ms,
+            );
+            self.save_action_states();
+        }
     }
 
     fn is_running(&self, worktree: &GitWorktree) -> bool {
         self.runtimes
             .get(&key(&worktree.path))
             .is_some_and(|items| !items.is_empty())
+    }
+
+    fn save_action_states(&self) {
+        if let Err(error) = self.action_states.save(&self.action_state_path) {
+            logging::write("Error", "ActionState", error.to_string());
+        }
     }
 
     fn process_count(&self, worktree: &GitWorktree) -> usize {
@@ -588,7 +736,8 @@ impl ParallelDevApp {
     fn handle_action(&mut self, action: UiAction) {
         let result = match action {
             UiAction::Launch(index, name) => self.launch_named(index, name, None),
-            UiAction::Build(index) => self.launch_build(index),
+            UiAction::RunAction(index, id) => self.launch_action(index, &id),
+            UiAction::OpenLog(path) => shell_open(&path),
             UiAction::Explorer(index) => self.open_explorer(index),
             UiAction::ManageSharedPaths(index) => {
                 self.shared_paths_dialog = Some(index);
@@ -759,6 +908,36 @@ impl ParallelDevApp {
                                 )),
                             shared_paths_configured: !self.settings.shared_directories.is_empty()
                                 || !self.settings.shared_files.is_empty(),
+                            git_changes: self.git_statuses.get(&key(&worktree.path)).cloned(),
+                            active_builds: self.runtimes.get(&key(&worktree.path)).map_or(
+                                0,
+                                |items| {
+                                    items
+                                        .iter()
+                                        .filter(|runtime| {
+                                            runtime.action_run.as_ref().is_some_and(|run| {
+                                                run.action.kind == CommandActionKind::Build
+                                            })
+                                        })
+                                        .count()
+                                },
+                            ),
+                            latest_build: self
+                                .action_states
+                                .latest_build(&key(&worktree.path), &self.settings.actions)
+                                .cloned(),
+                            actions: self.settings.actions.clone(),
+                            action_results: self
+                                .action_states
+                                .actions_for(&key(&worktree.path))
+                                .cloned()
+                                .unwrap_or_default(),
+                            shared_summary: shared_path_counts(
+                                &self.settings.repository_path,
+                                &worktree.path,
+                                &self.settings.shared_directories,
+                                &self.settings.shared_files,
+                            ),
                         },
                         self.settings.virtual_drive_letter,
                     ) {
@@ -802,8 +981,8 @@ impl ParallelDevApp {
                         {
                             open_path = Some(path);
                         }
-                        if let Some(path) = &self.last_build_log
-                            && quiet_button(ui, "Build log").clicked()
+                        if let Some(path) = &self.last_action_log
+                            && quiet_button(ui, "Last action log").clicked()
                         {
                             open_path = Some(path.clone());
                         }
@@ -1048,9 +1227,9 @@ impl ParallelDevApp {
                         settings_nav_button(
                             ui,
                             &mut self.settings_section,
-                            SettingsSection::Build,
-                            "Build",
-                            "Command and output",
+                            SettingsSection::Actions,
+                            "Actions",
+                            "Builds and scripts",
                         );
                     });
                     ui.separator();
@@ -1160,19 +1339,105 @@ impl ParallelDevApp {
                                     file_field(ui, "VS Code / Insiders", &mut form.vscode);
                                     file_field(ui, "Terminal executable", &mut form.terminal);
                                 }
-                                SettingsSection::Build => {
+                                SettingsSection::Actions => {
                                     section_intro(
                                         ui,
-                                        "Build",
-                                        "The command runs inside the environment and writes a log beside ParallelDev.exe.",
+                                        "Builds & scripts",
+                                        "Configure commands for each isolated worktree. npm scripts are read from Client/package.json and run from R:\\Client; dependencies are never installed automatically.",
                                     );
-                                    file_field(ui, "Build command", &mut form.build_command);
-                                    text_field(ui, "Arguments", &mut form.build_arguments);
-                                    folder_field(
-                                        ui,
-                                        "Working directory",
-                                        &mut form.build_directory,
-                                    );
+                                    ui.horizontal(|ui| {
+                                        if secondary_button(ui, "Add command action").clicked() {
+                                            form.actions.push(CommandAction {
+                                                id: new_action_id(),
+                                                name: "New action".to_owned(),
+                                                kind: CommandActionKind::Build,
+                                                command: String::new(),
+                                                arguments: String::new(),
+                                                working_directory: format!("{}:\\", form.drive_letter),
+                                                pinned: false,
+                                                npm_script: None,
+                                            });
+                                        }
+                                        if secondary_button(ui, "Refresh npm scripts").clicked() {
+                                            match actions::discover_npm_scripts(Path::new(&form.repository)) {
+                                                Ok(scripts) => {
+                                                    form.npm_scripts = scripts;
+                                                    form.action_error = None;
+                                                }
+                                                Err(error) => form.action_error = Some(error.to_string()),
+                                            }
+                                        }
+                                    });
+                                    if let Some(error) = &form.action_error {
+                                        ui.label(RichText::new(error).color(DANGER));
+                                    }
+                                    if form.npm_scripts.is_empty() {
+                                        ui.label(RichText::new("No scripts found in Client/package.json (missing manifest is OK for manual commands).")
+                                            .size(12.0).color(TEXT_MUTED));
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            egui::ComboBox::from_id_salt("npm-script-picker")
+                                                .selected_text(if form.selected_npm_script.is_empty() { "Select npm script" } else { &form.selected_npm_script })
+                                                .show_ui(ui, |ui| {
+                                                    for script in &form.npm_scripts {
+                                                        ui.selectable_value(&mut form.selected_npm_script, script.clone(), script);
+                                                    }
+                                                });
+                                            if secondary_button(ui, "Add npm script").clicked()
+                                                && !form.selected_npm_script.is_empty()
+                                            {
+                                                let script = form.selected_npm_script.clone();
+                                                form.actions.push(CommandAction {
+                                                    id: new_action_id(),
+                                                    name: script.clone(),
+                                                    kind: CommandActionKind::Script,
+                                                    command: String::new(),
+                                                    arguments: String::new(),
+                                                    working_directory: format!("{}:\\Client", form.drive_letter),
+                                                    pinned: false,
+                                                    npm_script: Some(script),
+                                                });
+                                            }
+                                        });
+                                    }
+                                    ui.add_space(8.0);
+                                    if form.actions.is_empty() {
+                                        ui.label(RichText::new("No actions configured.").color(TEXT_MUTED));
+                                    }
+                                    let mut remove = None;
+                                    let mut move_action = None;
+                                    for index in 0..form.actions.len() {
+                                        egui::Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, BORDER)).corner_radius(8).inner_margin(10).show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new(format!("ACTION {}", index + 1)).strong().color(TEXT_MUTED));
+                                                if secondary_button(ui, "↑").clicked() && index > 0 { move_action = Some((index, index - 1)); }
+                                                if secondary_button(ui, "↓").clicked() && index + 1 < form.actions.len() { move_action = Some((index, index + 1)); }
+                                                if danger_button(ui, "Remove").clicked() { remove = Some(index); }
+                                            });
+                                            let action = &mut form.actions[index];
+                                            ui.horizontal(|ui| {
+                                                ui.add_sized([240.0, 28.0], egui::TextEdit::singleline(&mut action.name).hint_text("Action name"));
+                                                egui::ComboBox::from_id_salt(("action-kind", index))
+                                                    .selected_text(match action.kind { CommandActionKind::Build => "Build", CommandActionKind::Script => "Script" })
+                                                    .show_ui(ui, |ui| {
+                                                        ui.selectable_value(&mut action.kind, CommandActionKind::Build, "Build");
+                                                        ui.selectable_value(&mut action.kind, CommandActionKind::Script, "Script");
+                                                    });
+                                                ui.checkbox(&mut action.pinned, "Pin to card");
+                                            });
+                                            if let Some(script) = &action.npm_script {
+                                                ui.label(RichText::new(format!("npm run {script} · R:\\Client")).monospace().color(TEXT_SECONDARY));
+                                                ui.label(RichText::new("This script is verified against each worktree's manifest before launch.").small().color(TEXT_MUTED));
+                                            } else {
+                                                file_field(ui, "Command", &mut action.command);
+                                                text_field(ui, "Arguments", &mut action.arguments);
+                                                folder_field(ui, "Working directory", &mut action.working_directory);
+                                            }
+                                        });
+                                        ui.add_space(6.0);
+                                    }
+                                    if let Some((from, to)) = move_action { form.actions.swap(from, to); }
+                                    if let Some(index) = remove { form.actions.remove(index); }
                                 }
                             });
                     });
@@ -1437,6 +1702,56 @@ fn environment_card(
                 });
             });
             ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let (git_text, git_color) = match &state.git_changes {
+                    None => ("Git: checking…".to_owned(), TEXT_MUTED),
+                    Some(Ok(0)) => ("Git: clean".to_owned(), SUCCESS),
+                    Some(Ok(count)) => (format!("Git: {count} change(s)"), WARNING),
+                    Some(Err(error)) => (format!("Git: {error}"), DANGER),
+                };
+                ui.label(RichText::new(git_text).color(git_color))
+                    .on_hover_text(
+                        state
+                            .git_changes
+                            .as_ref()
+                            .and_then(|result| result.as_ref().err())
+                            .map_or_else(String::new, Clone::clone),
+                    );
+                if state.active_builds > 0 {
+                    badge(
+                        ui,
+                        &format!("{} BUILD(S) RUNNING", state.active_builds),
+                        ACCENT,
+                    );
+                }
+                if let Some(result) = &state.latest_build {
+                    ui.label(
+                        RichText::new(format!("Latest Build: {}", action_result_text(result)))
+                            .color(action_result_color(result)),
+                    );
+                }
+                if state.shared_paths_configured {
+                    let (linked, total, problems) = state.shared_summary;
+                    let color = if problems > 0 {
+                        WARNING
+                    } else if total > 0 && linked == total {
+                        SUCCESS
+                    } else {
+                        TEXT_MUTED
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "Shared paths: {linked}/{total}{}",
+                            if problems > 0 {
+                                format!(" · {problems} issue(s)")
+                            } else {
+                                String::new()
+                            }
+                        ))
+                        .color(color),
+                    );
+                }
+            });
             egui::Frame::new()
                 .fill(SURFACE_RAISED)
                 .corner_radius(8)
@@ -1468,7 +1783,7 @@ fn environment_card(
                 ui.label(RichText::new(reason).color(WARNING));
             }
             ui.add_space(12.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("OPEN WITH")
                         .size(11.5)
@@ -1484,11 +1799,58 @@ fn environment_card(
                 if tool_button(ui, "Terminal").clicked() {
                     action = Some(UiAction::Launch(index, "Terminal"));
                 }
-                if tool_button(ui, "Build").clicked() {
-                    action = Some(UiAction::Build(index));
+                for configured in state.actions.iter().filter(|configured| configured.pinned) {
+                    let status = state.action_results.get(&configured.id);
+                    let label =
+                        if status.is_some_and(|result| result.status == ActionRunStatus::Running) {
+                            format!("{} · Running", configured.name)
+                        } else {
+                            configured.name.clone()
+                        };
+                    let response = tool_button(ui, &label);
+                    let response = if let Some(result) = status {
+                        response.on_hover_text(format!(
+                            "{} · {}",
+                            action_result_text(result),
+                            result.log_path.display()
+                        ))
+                    } else {
+                        response
+                    };
+                    if response.clicked() {
+                        action = Some(UiAction::RunAction(index, configured.id.clone()));
+                    }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.menu_button(RichText::new("More").color(TEXT_SECONDARY), |ui| {
+                        if !state.actions.is_empty() {
+                            ui.label(RichText::new("ACTIONS").small().strong().color(TEXT_MUTED));
+                            for configured in &state.actions {
+                                let result = state.action_results.get(&configured.id);
+                                let status =
+                                    result.map_or("Never run".to_owned(), action_result_text);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .button(format!("{} · {}", configured.name, status))
+                                        .clicked()
+                                    {
+                                        action =
+                                            Some(UiAction::RunAction(index, configured.id.clone()));
+                                        ui.close();
+                                    }
+                                    if let Some(result) = result
+                                        && ui
+                                            .small_button("Log")
+                                            .on_hover_text(result.log_path.display().to_string())
+                                            .clicked()
+                                    {
+                                        action = Some(UiAction::OpenLog(result.log_path.clone()));
+                                        ui.close();
+                                    }
+                                });
+                            }
+                            ui.separator();
+                        }
                         if ui.button("Open folder").clicked() {
                             action = Some(UiAction::Explorer(index));
                             ui.close();
@@ -1528,6 +1890,145 @@ fn environment_card(
             });
         });
     action
+}
+
+fn shared_path_counts(
+    primary: &Path,
+    worktree: &Path,
+    directories: &[String],
+    files: &[String],
+) -> (usize, usize, usize) {
+    let total = directories.len() + files.len();
+    if same_path(primary, worktree) {
+        return (total, total, 0);
+    }
+    let linked_directories = directories
+        .iter()
+        .filter(|path| has_shared_directory_junctions(worktree, &[(*path).clone()]))
+        .count();
+    let linked_files = files
+        .iter()
+        .filter(|path| has_shared_file_hardlinks(primary, worktree, &[(*path).clone()]))
+        .count();
+    let linked = linked_directories + linked_files;
+    (linked, total, total - linked)
+}
+
+pub(crate) fn action_profile(
+    action: &CommandAction,
+    drive_letter: char,
+    worktree: &Path,
+) -> AnyResult<ApplicationProfile> {
+    let drive_root = format!("{}:\\", drive_letter.to_ascii_uppercase());
+    if let Some(script) = &action.npm_script {
+        if !actions::worktree_has_npm_script(worktree, script)? {
+            return Err(format!(
+                "npm script '{script}' is not available: {} is missing or does not define it",
+                worktree.join("Client/package.json").display()
+            )
+            .into());
+        }
+        return Ok(ApplicationProfile {
+            name: action.name.clone(),
+            executable_path: cmd_executable_path(),
+            arguments: format!("/d /s /c \"npm.cmd run {script}\""),
+            working_directory: format!("{drive_root}Client"),
+        });
+    }
+    if action.command.trim().is_empty() {
+        return Err(format!("Configure command for '{}' in Settings", action.name).into());
+    }
+    let command = PathBuf::from(&action.command);
+    let extension = command
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    let working_directory = if action.working_directory.trim().is_empty() {
+        drive_root
+    } else {
+        action.working_directory.clone()
+    };
+    if extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat") {
+        Ok(ApplicationProfile {
+            name: action.name.clone(),
+            executable_path: cmd_executable_path(),
+            arguments: format!(
+                "/d /s /c \"{} {}\"",
+                quote_argument(&command).to_string_lossy(),
+                action.arguments
+            ),
+            working_directory,
+        })
+    } else {
+        Ok(ApplicationProfile {
+            name: action.name.clone(),
+            executable_path: command,
+            arguments: action.arguments.clone(),
+            working_directory,
+        })
+    }
+}
+
+fn cmd_executable_path() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join("cmd.exe")
+}
+
+fn action_result_text(result: &ActionRunResult) -> String {
+    match result.status {
+        ActionRunStatus::Running => "Running".to_owned(),
+        ActionRunStatus::Unknown => "Unknown (interrupted)".to_owned(),
+        ActionRunStatus::Succeeded => format!(
+            "Succeeded · {}",
+            format_duration(result.duration_ms.unwrap_or_default())
+        ),
+        ActionRunStatus::Failed => format!(
+            "Failed · exit {} · {}",
+            result.exit_code.unwrap_or(-1),
+            format_duration(result.duration_ms.unwrap_or_default())
+        ),
+    }
+}
+
+fn action_result_color(result: &ActionRunResult) -> Color32 {
+    match result.status {
+        ActionRunStatus::Running => ACCENT,
+        ActionRunStatus::Succeeded => SUCCESS,
+        ActionRunStatus::Failed => DANGER,
+        ActionRunStatus::Unknown => WARNING,
+    }
+}
+
+fn format_duration(milliseconds: u64) -> String {
+    if milliseconds < 1_000 {
+        format!("{milliseconds} ms")
+    } else {
+        format!("{:.1} s", milliseconds as f64 / 1_000.0)
+    }
+}
+
+fn unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn next_action_run_id() -> u64 {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    unix_time_ms().wrapping_shl(16) ^ NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn new_action_id() -> String {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!(
+        "action-{}-{}",
+        unix_time_ms(),
+        NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
 }
 
 fn shared_directory_state(
@@ -1593,9 +2094,15 @@ impl SettingsForm {
             delphi_arguments: delphi.arguments,
             vscode: vscode.executable_path.display().to_string(),
             terminal: terminal.executable_path.display().to_string(),
-            build_command: settings.build.command.clone(),
-            build_arguments: settings.build.arguments.clone(),
-            build_directory: settings.build.working_directory.clone(),
+            actions: if settings.actions.is_empty() {
+                vec![CommandAction::default()]
+            } else {
+                settings.actions.clone()
+            },
+            npm_scripts: actions::discover_npm_scripts(&settings.repository_path)
+                .unwrap_or_default(),
+            selected_npm_script: String::new(),
+            action_error: None,
         }
     }
 
@@ -1631,9 +2138,7 @@ impl SettingsForm {
             arguments: String::new(),
             working_directory: root,
         });
-        settings.build.command = self.build_command;
-        settings.build.arguments = self.build_arguments;
-        settings.build.working_directory = self.build_directory;
+        settings.actions = self.actions;
         settings::validate(&settings)?;
         Ok(settings)
     }
@@ -2053,4 +2558,65 @@ fn key(path: &Path) -> String {
 }
 fn same_path(left: &Path, right: &Path) -> bool {
     key(left) == key(right)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempWorktree(PathBuf);
+
+    impl TempWorktree {
+        fn new() -> Self {
+            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "ParallelDev-Action-Profile-{}-{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(path.join("Client")).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempWorktree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn npm_script_runs_from_environment_client_directory() {
+        let worktree = TempWorktree::new();
+        std::fs::write(
+            worktree.0.join("Client/package.json"),
+            r#"{"scripts":{"build":"vite build"}}"#,
+        )
+        .unwrap();
+        let action = CommandAction {
+            id: "client-build".to_owned(),
+            name: "Client build".to_owned(),
+            npm_script: Some("build".to_owned()),
+            ..CommandAction::default()
+        };
+
+        let profile = action_profile(&action, 'R', &worktree.0).unwrap();
+        assert_eq!(profile.executable_path, cmd_executable_path());
+        assert_eq!(profile.arguments, "/d /s /c \"npm.cmd run build\"");
+        assert_eq!(profile.working_directory, r"R:\Client");
+    }
+
+    #[test]
+    fn npm_script_reports_missing_or_branch_specific_manifest() {
+        let worktree = TempWorktree::new();
+        let action = CommandAction {
+            npm_script: Some("build".to_owned()),
+            ..CommandAction::default()
+        };
+
+        let error = action_profile(&action, 'R', &worktree.0).unwrap_err();
+        assert!(error.to_string().contains("Client/package.json"));
+    }
 }

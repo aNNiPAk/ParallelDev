@@ -38,6 +38,42 @@ pub struct BuildProfile {
     pub working_directory: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum CommandActionKind {
+    Build,
+    #[default]
+    Script,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct CommandAction {
+    pub id: String,
+    pub name: String,
+    pub kind: CommandActionKind,
+    pub command: String,
+    pub arguments: String,
+    pub working_directory: String,
+    pub pinned: bool,
+    pub npm_script: Option<String>,
+}
+
+impl Default for CommandAction {
+    fn default() -> Self {
+        Self {
+            id: "build-default".to_owned(),
+            name: "Build".to_owned(),
+            kind: CommandActionKind::Build,
+            command: String::new(),
+            arguments: String::new(),
+            working_directory: String::new(),
+            pinned: true,
+            npm_script: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct AppSettings {
@@ -50,6 +86,7 @@ pub struct AppSettings {
     pub shared_files: Vec<String>,
     pub applications: Vec<ApplicationProfile>,
     pub build: BuildProfile,
+    pub actions: Vec<CommandAction>,
 }
 
 impl Default for AppSettings {
@@ -64,6 +101,7 @@ impl Default for AppSettings {
             shared_files: Vec::new(),
             applications: Vec::new(),
             build: BuildProfile::default(),
+            actions: vec![CommandAction::default()],
         }
     }
 }

@@ -148,4 +148,9 @@ impl GitRunner {
         self.run(Some(worktree), ["status", "--porcelain"])
             .map(|value| !value.is_empty())
     }
+
+    pub fn change_count(&self, worktree: &Path) -> Result<usize, GitError> {
+        self.run(Some(worktree), ["status", "--porcelain"])
+            .map(|value| value.lines().filter(|line| !line.is_empty()).count())
+    }
 }
