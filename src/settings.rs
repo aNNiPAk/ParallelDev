@@ -67,31 +67,48 @@ pub fn validate(settings: &AppSettings) -> SettingsResult<()> {
         return Err("Git executable is required".into());
     }
     for directory in &settings.shared_directories {
-        let directory = directory.trim();
-        let path = Path::new(directory);
-        if directory.is_empty()
-            || path.is_absolute()
-            || path.components().any(|component| {
-                matches!(
-                    component,
-                    Component::Prefix(_)
-                        | Component::RootDir
-                        | Component::ParentDir
-                        | Component::CurDir
-                )
-            })
-        {
-            return Err(format!(
-                "shared directory must be a relative path inside the repository: {directory}"
-            )
-            .into());
-        }
+        validate_relative_shared_path(directory)?;
+    }
+    for file in &settings.shared_files {
+        validate_relative_shared_path(file)?;
+    }
+    if settings.shared_directories.iter().any(|directory| {
+        settings.shared_files.iter().any(|file| {
+            file.eq_ignore_ascii_case(directory)
+                || file.starts_with(&format!("{directory}\\"))
+                || directory.starts_with(&format!("{file}\\"))
+        })
+    }) {
+        return Err("shared files and directories cannot overlap".into());
     }
     if !settings.repository_path.as_os_str().is_empty()
         && !settings.worktrees_root.as_os_str().is_empty()
         && is_inside(&settings.repository_path, &settings.worktrees_root)?
     {
         return Err("worktrees root cannot be inside the primary repository".into());
+    }
+    Ok(())
+}
+
+fn validate_relative_shared_path(value: &str) -> SettingsResult<()> {
+    let directory = value.trim();
+    let path = Path::new(directory);
+    if directory.is_empty()
+        || path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                Component::Prefix(_)
+                    | Component::RootDir
+                    | Component::ParentDir
+                    | Component::CurDir
+            )
+        })
+    {
+        return Err(format!(
+            "shared path must be a relative path inside the repository: {directory}"
+        )
+        .into());
     }
     Ok(())
 }

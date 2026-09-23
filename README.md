@@ -40,7 +40,7 @@ The interface forces a consistent high-contrast dark theme instead of inheriting
 
 Settings uses native folder pickers for repository/worktree/build directories and native file pickers for Git, Delphi, VS Code, Terminal, and Build executables. VS Code is started with a worktree-specific `--user-data-dir`; Explorer intentionally opens the physical worktree path.
 
-When creating an environment, the optional shared dependency setting can create NTFS junctions for configured repository-relative directories (by default `node_modules`). This is useful for immutable dependency trees or runtime libraries such as `ThirdParty\Runtime`; keep build outputs and generated directories private to each worktree.
+Settings lets you add shared folders and individual files with native pickers. When creating an environment, folders use NTFS junctions and individual files use hard links. File links require the primary checkout and worktree to be on the same volume. This is useful for immutable dependency trees or runtime libraries such as `ThirdParty\Runtime` and `Bin\runtime.dll`; keep build outputs and generated directories private to each worktree. Linked files and folders are the same underlying data in both worktrees.
 
 Runtime logs are written directly beside the executable: daily `ParallelDev-YYYYMMDD.log` files and per-build `Build-*.log` files. The executable directory therefore must be writable.
 

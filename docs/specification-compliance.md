@@ -4,9 +4,9 @@
 |---|---|
 | Native application | Rust 2024 with `eframe`/`egui`, native dialogs, and direct Win32 system APIs; one MSVC executable. |
 | Git | Direct `git.exe` execution, porcelain worktree parsing, new/existing branch creation, safe normal removal, primary worktree protection. |
-| Settings | JSON under `%LOCALAPPDATA%`; native file and directory pickers; atomic replacement with `MoveFileExW`; configurable repository-relative shared dependency directories. |
+| Settings | JSON under `%LOCALAPPDATA%`; native file and directory pickers; atomic replacement with `MoveFileExW`; configurable repository-relative shared dependency directories and files. |
 | Isolation | Separate logon-session DOS-device namespace; one process host mode embedded in the main executable. |
-| Shared dependencies | Optional NTFS junctions from additional worktrees to dependency/runtime directories in the primary worktree; junctions are removed safely before worktree removal. |
+| Shared dependencies | Optional NTFS junctions for directories and hard links for files from additional worktrees to paths in the primary worktree; links are removed safely before worktree removal. |
 | Inheritance | Automated `--self-test` proves root and child process isolation for two concurrent `R:\` mappings. |
 | Processes | Suspended creation, Job Object accounting, graceful `WM_CLOSE`, explicit force stop, captured build output. |
 | Applications | Delphi, VS Code, Terminal, Build, Explorer; VS Code uses an environment-specific user-data directory. |

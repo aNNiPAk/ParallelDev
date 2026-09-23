@@ -47,6 +47,7 @@ pub struct AppSettings {
     pub default_base_branch: String,
     pub git_executable: PathBuf,
     pub shared_directories: Vec<String>,
+    pub shared_files: Vec<String>,
     pub applications: Vec<ApplicationProfile>,
     pub build: BuildProfile,
 }
@@ -60,6 +61,7 @@ impl Default for AppSettings {
             default_base_branch: "master".to_owned(),
             git_executable: PathBuf::from("git.exe"),
             shared_directories: vec!["node_modules".to_owned()],
+            shared_files: Vec::new(),
             applications: Vec::new(),
             build: BuildProfile::default(),
         }

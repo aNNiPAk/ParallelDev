@@ -1,6 +1,8 @@
 use crate::environment::{
     ControlledProcess, ProcessLauncher, create_shared_directory_junctions,
-    has_shared_directory_junctions, remove_shared_directory_junctions, validate_shared_directories,
+    create_shared_file_hardlinks, has_shared_directory_junctions, has_shared_file_hardlinks,
+    remove_shared_directory_junctions, remove_shared_file_hardlinks, validate_shared_directories,
+    validate_shared_files,
 };
 use crate::git::{GitRunner, WorktreeService, default_worktree_path};
 use crate::logging;
@@ -104,7 +106,9 @@ struct SettingsForm {
     drive_letter: String,
     base_branch: String,
     git: String,
-    shared_directories: String,
+    shared_directories: Vec<String>,
+    shared_files: Vec<String>,
+    shared_paths_error: Option<String>,
     delphi: String,
     delphi_arguments: String,
     vscode: String,
@@ -230,29 +234,45 @@ impl ParallelDevApp {
             PathBuf::from(form.path.trim())
         };
         if form.link_shared_directories {
-            if self.settings.shared_directories.is_empty() {
-                return Err(
-                    "Configure at least one shared dependency directory in Settings".into(),
-                );
+            if self.settings.shared_directories.is_empty() && self.settings.shared_files.is_empty()
+            {
+                return Err("Add at least one shared directory or file in Settings".into());
             }
             validate_shared_directories(
                 &self.settings.repository_path,
                 &self.settings.shared_directories,
             )?;
+            validate_shared_files(&self.settings.repository_path, &self.settings.shared_files)?;
         }
         let service = WorktreeService::new(self.git());
         match form.mode {
             CreateMode::New => service.create_new(branch, form.base.trim(), &path)?,
             CreateMode::Existing => service.create_existing(branch, &path)?,
         };
-        let junction_error = if form.link_shared_directories {
-            create_shared_directory_junctions(
+        let link_error = if form.link_shared_directories {
+            let linked_directories = create_shared_directory_junctions(
                 &self.settings.repository_path,
                 &path,
                 &self.settings.shared_directories,
-            )
-            .err()
-            .map(|error| error.to_string())
+            );
+            match linked_directories {
+                Ok(directories) => create_shared_file_hardlinks(
+                    &self.settings.repository_path,
+                    &path,
+                    &self.settings.shared_files,
+                )
+                .err()
+                .map(|error| {
+                    let created_directories = directories
+                        .iter()
+                        .filter_map(|link| link.strip_prefix(&path).ok())
+                        .map(|relative| relative.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>();
+                    let _ = remove_shared_directory_junctions(&path, &created_directories);
+                    error.to_string()
+                }),
+                Err(error) => Some(error.to_string()),
+            }
         } else {
             None
         };
@@ -275,10 +295,10 @@ impl ParallelDevApp {
             if let Some(index) = index {
                 self.launch_named(index, profile, None)?;
             }
-        }
-        if let Some(error) = junction_error {
+        };
+        if let Some(error) = link_error {
             self.error(format!(
-                "Environment {branch} was created, but shared directories could not be linked: {error}"
+                "Environment {branch} was created, but shared paths could not be linked: {error}"
             ));
         } else if form.link_shared_directories {
             self.info(format!(
@@ -398,10 +418,10 @@ impl ParallelDevApp {
 
     fn link_dependencies(&mut self, index: usize) -> AnyResult<()> {
         if index == 0 {
-            return Err("The primary worktree already owns the shared directories".into());
+            return Err("The primary worktree already owns the shared paths".into());
         }
-        if self.settings.shared_directories.is_empty() {
-            return Err("Configure shared dependency directories in Settings".into());
+        if self.settings.shared_directories.is_empty() && self.settings.shared_files.is_empty() {
+            return Err("Configure shared directories or files in Settings".into());
         }
         let worktree = self
             .worktrees
@@ -412,13 +432,31 @@ impl ParallelDevApp {
             &worktree.path,
             &self.settings.shared_directories,
         )?;
-        if junctions.is_empty() {
-            self.info("Shared dependency junctions are already up to date");
+        let hardlinks = match create_shared_file_hardlinks(
+            &self.settings.repository_path,
+            &worktree.path,
+            &self.settings.shared_files,
+        ) {
+            Ok(hardlinks) => hardlinks,
+            Err(error) => {
+                let created_directories = junctions
+                    .iter()
+                    .filter_map(|path| path.strip_prefix(&worktree.path).ok())
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>();
+                let _ = remove_shared_directory_junctions(&worktree.path, &created_directories);
+                return Err(error.into());
+            }
+        };
+        if junctions.is_empty() && hardlinks.is_empty() {
+            self.info("Shared links are already up to date");
         } else {
             self.info(format!(
-                "Created {} shared dependency junction{}",
+                "Created {} folder junction{} and {} file hard link{}",
                 junctions.len(),
-                if junctions.len() == 1 { "" } else { "s" }
+                if junctions.len() == 1 { "" } else { "s" },
+                hardlinks.len(),
+                if hardlinks.len() == 1 { "" } else { "s" }
             ));
         }
         Ok(())
@@ -475,24 +513,59 @@ impl ParallelDevApp {
         }
         let path = worktree.path.clone();
         let git = self.git();
-        if git.has_changes(&path)? {
-            return Err("This worktree has modified or untracked files and was not removed".into());
-        }
-        let removed_junctions =
+        let removed_directories =
             remove_shared_directory_junctions(&path, &self.settings.shared_directories)?;
-        if let Err(error) = WorktreeService::new(git).remove(&path) {
-            if !removed_junctions.is_empty() {
-                let restore = removed_junctions
-                    .iter()
-                    .filter_map(|junction| junction.strip_prefix(&path).ok())
-                    .map(|relative| relative.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>();
-                let _ = create_shared_directory_junctions(
-                    &self.settings.repository_path,
-                    &path,
-                    &restore,
+        let restore_directories = || {
+            let relative_directories = removed_directories
+                .iter()
+                .filter_map(|link| link.strip_prefix(&path).ok())
+                .map(|relative| relative.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            let _ = create_shared_directory_junctions(
+                &self.settings.repository_path,
+                &path,
+                &relative_directories,
+            );
+        };
+        match git.has_changes(&path) {
+            Ok(true) => {
+                restore_directories();
+                return Err(
+                    "This worktree has modified or untracked files and was not removed".into(),
                 );
             }
+            Err(error) => {
+                restore_directories();
+                return Err(error.into());
+            }
+            Ok(false) => {}
+        }
+        let removed_files = match remove_shared_file_hardlinks(
+            &self.settings.repository_path,
+            &path,
+            &self.settings.shared_files,
+        ) {
+            Ok(files) => files,
+            Err(error) => {
+                restore_directories();
+                return Err(error.into());
+            }
+        };
+        let restore_links = || {
+            restore_directories();
+            let relative_files = removed_files
+                .iter()
+                .filter_map(|link| link.strip_prefix(&path).ok())
+                .map(|relative| relative.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            let _ = create_shared_file_hardlinks(
+                &self.settings.repository_path,
+                &path,
+                &relative_files,
+            );
+        };
+        if let Err(error) = WorktreeService::new(git).remove(&path) {
+            restore_links();
             return Err(error.into());
         }
         self.refresh()?;
@@ -696,10 +769,15 @@ impl ParallelDevApp {
                             primary: index == 0,
                             running: self.is_running(worktree),
                             process_count: self.process_count(worktree),
-                            shared_directories: has_shared_directory_junctions(
-                                &worktree.path,
-                                &self.settings.shared_directories,
-                            ),
+                            shared_directories: index != 0
+                                && (has_shared_directory_junctions(
+                                    &worktree.path,
+                                    &self.settings.shared_directories,
+                                ) || has_shared_file_hardlinks(
+                                    &self.settings.repository_path,
+                                    &worktree.path,
+                                    &self.settings.shared_files,
+                                )),
                         },
                         self.settings.virtual_drive_letter,
                     ) {
@@ -840,18 +918,72 @@ impl ParallelDevApp {
                                         );
                                     });
                                     file_field(ui, "Git executable", &mut form.git);
-                                    field_label(ui, "Shared dependency directories");
+                                    field_label(ui, "Shared dependency folders");
                                     ui.label(
                                         RichText::new(
-                                            "One repository-relative directory per line. Example: node_modules or ThirdParty\\Runtime",
+                                            "Choose folders from the primary checkout. A directory junction exposes their contents in each worktree.",
                                         )
                                         .size(12.0)
                                         .color(TEXT_MUTED),
                                     );
-                                    ui.add_sized(
-                                        [ui.available_width(), 86.0],
-                                        egui::TextEdit::multiline(&mut form.shared_directories),
+                                    let mut remove_directory = None;
+                                    for (index, directory) in
+                                        form.shared_directories.iter().enumerate()
+                                    {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(directory).monospace());
+                                            if danger_button(ui, "Remove").clicked() {
+                                                remove_directory = Some(index);
+                                            }
+                                        });
+                                    }
+                                    if let Some(index) = remove_directory {
+                                        form.shared_directories.remove(index);
+                                    }
+                                    if secondary_button(ui, "Add folder…").clicked()
+                                        && let Some(path) = pick_folder_from(&form.repository)
+                                    {
+                                        add_relative_picker_path(
+                                            &form.repository,
+                                            path,
+                                            &mut form.shared_directories,
+                                            &mut form.shared_paths_error,
+                                        );
+                                    }
+                                    ui.add_space(12.0);
+                                    field_label(ui, "Shared dependency files");
+                                    ui.label(
+                                        RichText::new(
+                                            "Individual files use NTFS hard links. The checkout and worktree must be on the same volume.",
+                                        )
+                                        .size(12.0)
+                                        .color(TEXT_MUTED),
                                     );
+                                    let mut remove_file = None;
+                                    for (index, file) in form.shared_files.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(file).monospace());
+                                            if danger_button(ui, "Remove").clicked() {
+                                                remove_file = Some(index);
+                                            }
+                                        });
+                                    }
+                                    if let Some(index) = remove_file {
+                                        form.shared_files.remove(index);
+                                    }
+                                    if secondary_button(ui, "Add file…").clicked()
+                                        && let Some(path) = pick_shared_file(&form.repository)
+                                    {
+                                        add_relative_picker_path(
+                                            &form.repository,
+                                            path,
+                                            &mut form.shared_files,
+                                            &mut form.shared_paths_error,
+                                        );
+                                    }
+                                    if let Some(error) = &form.shared_paths_error {
+                                        ui.label(RichText::new(error).color(DANGER));
+                                    }
                                 }
                                 SettingsSection::Applications => {
                                     section_intro(
@@ -993,12 +1125,12 @@ impl ParallelDevApp {
                     .show(ui, |ui| {
                         ui.checkbox(
                             &mut form.link_shared_directories,
-                            "Link shared dependency directories from the primary checkout",
+                            "Link shared dependency paths from the primary checkout",
                         );
                         if form.link_shared_directories {
                             ui.label(
                                 RichText::new(
-                                    "Configured directories will be junctions, so both branches use the same files.",
+                                    "Folders use junctions; files use hard links and must be on the same volume. Both worktrees access the same data.",
                                 )
                                 .size(12.0)
                                 .color(WARNING),
@@ -1197,7 +1329,7 @@ fn environment_card(
                         }
                         if !state.primary
                             && !state.shared_directories
-                            && ui.button("Share dependency directories").clicked()
+                            && ui.button("Link shared dependencies").clicked()
                         {
                             action = Some(UiAction::LinkDependencies(index));
                             ui.close();
@@ -1244,7 +1376,9 @@ impl SettingsForm {
             drive_letter: settings.virtual_drive_letter.to_string(),
             base_branch: settings.default_base_branch.clone(),
             git: settings.git_executable.display().to_string(),
-            shared_directories: settings.shared_directories.join("\n"),
+            shared_directories: settings.shared_directories.clone(),
+            shared_files: settings.shared_files.clone(),
+            shared_paths_error: None,
             delphi: delphi.executable_path.display().to_string(),
             delphi_arguments: delphi.arguments,
             vscode: vscode.executable_path.display().to_string(),
@@ -1266,13 +1400,8 @@ impl SettingsForm {
             .to_ascii_uppercase();
         settings.default_base_branch = self.base_branch.trim().to_owned();
         settings.git_executable = PathBuf::from(self.git.trim());
-        settings.shared_directories = self
-            .shared_directories
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
+        settings.shared_directories = self.shared_directories;
+        settings.shared_files = self.shared_files;
         let root = format!("{}:\\", settings.virtual_drive_letter);
         settings.set_application(ApplicationProfile {
             name: "Delphi".into(),
@@ -1543,6 +1672,63 @@ fn pick_folder(current: &str) -> Option<PathBuf> {
         dialog = dialog.set_directory(current);
     }
     dialog.pick_folder()
+}
+
+fn pick_folder_from(repository: &str) -> Option<PathBuf> {
+    let mut dialog = FileDialog::new();
+    let repository = Path::new(repository);
+    if repository.is_dir() {
+        dialog = dialog.set_directory(repository);
+    }
+    dialog.pick_folder()
+}
+
+fn pick_shared_file(repository: &str) -> Option<PathBuf> {
+    let mut dialog = FileDialog::new();
+    let repository = Path::new(repository);
+    if repository.is_dir() {
+        dialog = dialog.set_directory(repository);
+    }
+    dialog.pick_file()
+}
+
+fn add_relative_picker_path(
+    repository: &str,
+    selected: PathBuf,
+    entries: &mut Vec<String>,
+    error: &mut Option<String>,
+) {
+    let repository = Path::new(repository);
+    let canonical_repository = match repository.canonicalize() {
+        Ok(path) => path,
+        Err(problem) => {
+            *error = Some(format!("Cannot open repository path: {problem}"));
+            return;
+        }
+    };
+    let canonical_selected = match selected.canonicalize() {
+        Ok(path) => path,
+        Err(problem) => {
+            *error = Some(format!("Cannot resolve selected path: {problem}"));
+            return;
+        }
+    };
+    let relative = match canonical_selected.strip_prefix(&canonical_repository) {
+        Ok(path) if !path.as_os_str().is_empty() => path,
+        _ => {
+            *error = Some("Choose a path located inside the primary repository".to_owned());
+            return;
+        }
+    };
+    let relative = relative.to_string_lossy().into_owned();
+    if !entries
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&relative))
+    {
+        entries.push(relative);
+        entries.sort_by_key(|entry| entry.to_ascii_lowercase());
+    }
+    *error = None;
 }
 
 fn prepare_vs_code_profile(
