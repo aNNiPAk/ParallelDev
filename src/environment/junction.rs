@@ -112,6 +112,66 @@ pub fn validate_shared_files(primary_worktree: &Path, files: &[String]) -> io::R
     Ok(())
 }
 
+pub fn shared_file_contents_match(primary_file: &Path, worktree_file: &Path) -> io::Result<bool> {
+    same_contents(primary_file, worktree_file)
+}
+
+pub fn relink_shared_file_hardlink(
+    primary_worktree: &Path,
+    target_worktree: &Path,
+    relative: &str,
+) -> io::Result<()> {
+    validate_shared_files(primary_worktree, &[relative.to_owned()])?;
+    let source = primary_worktree.join(relative).canonicalize()?;
+    let destination = target_worktree.join(relative);
+    if fs::symlink_metadata(&destination).is_ok_and(|metadata| metadata.file_type().is_file())
+        && same_file(&source, &destination)?
+    {
+        return Ok(());
+    }
+    if let Ok(metadata) = fs::symlink_metadata(&destination)
+        && !metadata.file_type().is_file()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists and is not a file", destination.display()),
+        ));
+    }
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let backup = if destination.exists() {
+        let backup =
+            destination.with_extension(format!("paralleldev-relink-{}.bak", std::process::id()));
+        if fs::symlink_metadata(&backup).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("temporary backup {} already exists", backup.display()),
+            ));
+        }
+        fs::rename(&destination, &backup)?;
+        Some(backup)
+    } else {
+        None
+    };
+
+    if let Err(error) = fs::hard_link(&source, &destination) {
+        if let Some(backup) = &backup {
+            let _ = fs::rename(backup, &destination);
+        }
+        return Err(error);
+    }
+    if let Some(backup) = &backup
+        && let Err(error) = fs::remove_file(backup)
+    {
+        let _ = fs::remove_file(&destination);
+        let _ = fs::rename(backup, &destination);
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub fn create_shared_file_hardlinks(
     primary_worktree: &Path,
     target_worktree: &Path,

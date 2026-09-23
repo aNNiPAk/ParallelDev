@@ -1,8 +1,8 @@
 use crate::environment::{
     ControlledProcess, ProcessLauncher, create_shared_directory_junctions,
     create_shared_file_hardlinks, has_shared_directory_junctions, has_shared_file_hardlinks,
-    remove_shared_directory_junctions, remove_shared_file_hardlinks, validate_shared_directories,
-    validate_shared_files,
+    relink_shared_file_hardlink, remove_shared_directory_junctions, remove_shared_file_hardlinks,
+    shared_file_contents_match, validate_shared_directories, validate_shared_files,
 };
 use crate::git::{GitRunner, WorktreeService, default_worktree_path};
 use crate::logging;
@@ -62,6 +62,8 @@ struct ParallelDevApp {
     settings_form: Option<SettingsForm>,
     settings_section: SettingsSection,
     create_form: Option<CreateForm>,
+    shared_paths_dialog: Option<usize>,
+    relink_file_confirmation: Option<(usize, String)>,
     force_stop: Option<usize>,
     last_build_log: Option<PathBuf>,
 }
@@ -122,9 +124,26 @@ enum UiAction {
     Launch(usize, &'static str),
     Build(usize),
     Explorer(usize),
-    LinkDependencies(usize),
+    ManageSharedPaths(usize),
     Stop(usize),
     Remove(usize),
+}
+
+enum SharedPathAction {
+    LinkDirectory(String),
+    LinkFile(String),
+    ConfirmFileRelink(String),
+}
+
+#[derive(Clone, Copy)]
+enum SharedFileState {
+    Linked,
+    NotLinked,
+    SameContent,
+    Diverged,
+    MissingPrimary,
+    TargetConflict,
+    Unavailable,
 }
 
 #[derive(Clone, Copy)]
@@ -132,7 +151,8 @@ struct CardState {
     primary: bool,
     running: bool,
     process_count: usize,
-    shared_directories: bool,
+    has_shared_paths: bool,
+    shared_paths_configured: bool,
 }
 
 impl ParallelDevApp {
@@ -152,6 +172,8 @@ impl ParallelDevApp {
             settings_form: None,
             settings_section: SettingsSection::Workspace,
             create_form: None,
+            shared_paths_dialog: None,
+            relink_file_confirmation: None,
             force_stop: None,
             last_build_log: None,
         };
@@ -416,52 +438,6 @@ impl ParallelDevApp {
         shell_open(&worktree.path)
     }
 
-    fn link_dependencies(&mut self, index: usize) -> AnyResult<()> {
-        if index == 0 {
-            return Err("The primary worktree already owns the shared paths".into());
-        }
-        if self.settings.shared_directories.is_empty() && self.settings.shared_files.is_empty() {
-            return Err("Configure shared directories or files in Settings".into());
-        }
-        let worktree = self
-            .worktrees
-            .get(index)
-            .ok_or("Environment no longer exists")?;
-        let junctions = create_shared_directory_junctions(
-            &self.settings.repository_path,
-            &worktree.path,
-            &self.settings.shared_directories,
-        )?;
-        let hardlinks = match create_shared_file_hardlinks(
-            &self.settings.repository_path,
-            &worktree.path,
-            &self.settings.shared_files,
-        ) {
-            Ok(hardlinks) => hardlinks,
-            Err(error) => {
-                let created_directories = junctions
-                    .iter()
-                    .filter_map(|path| path.strip_prefix(&worktree.path).ok())
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>();
-                let _ = remove_shared_directory_junctions(&worktree.path, &created_directories);
-                return Err(error.into());
-            }
-        };
-        if junctions.is_empty() && hardlinks.is_empty() {
-            self.info("Shared links are already up to date");
-        } else {
-            self.info(format!(
-                "Created {} folder junction{} and {} file hard link{}",
-                junctions.len(),
-                if junctions.len() == 1 { "" } else { "s" },
-                hardlinks.len(),
-                if hardlinks.len() == 1 { "" } else { "s" }
-            ));
-        }
-        Ok(())
-    }
-
     fn request_stop(&mut self, index: usize) -> AnyResult<()> {
         let worktree = self
             .worktrees
@@ -614,7 +590,10 @@ impl ParallelDevApp {
             UiAction::Launch(index, name) => self.launch_named(index, name, None),
             UiAction::Build(index) => self.launch_build(index),
             UiAction::Explorer(index) => self.open_explorer(index),
-            UiAction::LinkDependencies(index) => self.link_dependencies(index),
+            UiAction::ManageSharedPaths(index) => {
+                self.shared_paths_dialog = Some(index);
+                Ok(())
+            }
             UiAction::Stop(index) => self.request_stop(index),
             UiAction::Remove(index) => self.remove(index),
         };
@@ -769,7 +748,7 @@ impl ParallelDevApp {
                             primary: index == 0,
                             running: self.is_running(worktree),
                             process_count: self.process_count(worktree),
-                            shared_directories: index != 0
+                            has_shared_paths: index != 0
                                 && (has_shared_directory_junctions(
                                     &worktree.path,
                                     &self.settings.shared_directories,
@@ -778,6 +757,8 @@ impl ParallelDevApp {
                                     &worktree.path,
                                     &self.settings.shared_files,
                                 )),
+                            shared_paths_configured: !self.settings.shared_directories.is_empty()
+                                || !self.settings.shared_files.is_empty(),
                         },
                         self.settings.virtual_drive_letter,
                     ) {
@@ -833,6 +814,189 @@ impl ParallelDevApp {
             && let Err(error) = shell_open(&path)
         {
             self.error(error);
+        }
+    }
+
+    fn shared_paths_window(&mut self, context: &egui::Context) {
+        let Some(index) = self.shared_paths_dialog else {
+            return;
+        };
+        let Some(worktree) = self.worktrees.get(index) else {
+            self.shared_paths_dialog = None;
+            return;
+        };
+        let worktree_path = worktree.path.clone();
+        let branch = worktree.branch_name().unwrap_or("Detached HEAD").to_owned();
+        let primary_path = self.settings.repository_path.clone();
+        let directories = self.settings.shared_directories.clone();
+        let files = self.settings.shared_files.clone();
+        let mut open = true;
+        let mut action = None;
+        egui::Window::new(format!("Shared paths · {branch}"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(700.0)
+            .min_width(560.0)
+            .max_height(620.0)
+            .show(context, |ui| {
+                ui.label(
+                    RichText::new("Each path is checked against the primary checkout.")
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(8.0);
+                if directories.is_empty() && files.is_empty() {
+                    ui.label("No shared paths configured. Add folders or files in Settings.");
+                }
+                if !directories.is_empty() {
+                    field_label(ui, "FOLDERS");
+                    for relative in &directories {
+                        let (label, color, linkable) = shared_directory_state(
+                            &primary_path,
+                            &worktree_path,
+                            relative,
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(relative).monospace().color(TEXT_PRIMARY));
+                            badge(ui, label, color);
+                            if linkable && secondary_button(ui, "Link").clicked() {
+                                action = Some(SharedPathAction::LinkDirectory(relative.clone()));
+                            }
+                        });
+                    }
+                }
+                if !files.is_empty() {
+                    if !directories.is_empty() {
+                        ui.add_space(10.0);
+                    }
+                    field_label(ui, "FILES");
+                    for relative in &files {
+                        let state = shared_file_state(&primary_path, &worktree_path, relative);
+                        let (label, color, button) = match state {
+                            SharedFileState::Linked => ("Linked", SUCCESS, None),
+                            SharedFileState::NotLinked => ("Not linked", WARNING, Some("Link")),
+                            SharedFileState::SameContent => {
+                                ("Same contents · not linked", WARNING, Some("Link"))
+                            }
+                            SharedFileState::Diverged => {
+                                ("Different contents", DANGER, Some("Relink…"))
+                            }
+                            SharedFileState::MissingPrimary => ("Missing in primary", DANGER, None),
+                            SharedFileState::TargetConflict => ("Target is not a file", DANGER, None),
+                            SharedFileState::Unavailable => ("Cannot inspect", DANGER, None),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(relative).monospace().color(TEXT_PRIMARY));
+                            badge(ui, label, color);
+                            if let Some(button) = button
+                                && secondary_button(ui, button).clicked()
+                            {
+                                action = Some(if matches!(state, SharedFileState::Diverged) {
+                                    SharedPathAction::ConfirmFileRelink(relative.clone())
+                                } else {
+                                    SharedPathAction::LinkFile(relative.clone())
+                                });
+                            }
+                        });
+                    }
+                }
+                ui.add_space(12.0);
+                ui.separator();
+                ui.label(
+                    RichText::new(
+                        "Relinking a changed file replaces the worktree copy with the primary file.",
+                    )
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+                );
+            });
+        if !open {
+            self.shared_paths_dialog = None;
+        }
+        match action {
+            Some(SharedPathAction::LinkDirectory(relative)) => {
+                match create_shared_directory_junctions(
+                    &primary_path,
+                    &worktree_path,
+                    std::slice::from_ref(&relative),
+                ) {
+                    Ok(_) => self.info(format!("Linked folder {relative}")),
+                    Err(error) => self.error(error),
+                }
+            }
+            Some(SharedPathAction::LinkFile(relative)) => {
+                match create_shared_file_hardlinks(
+                    &primary_path,
+                    &worktree_path,
+                    std::slice::from_ref(&relative),
+                ) {
+                    Ok(_) => self.info(format!("Linked file {relative}")),
+                    Err(error) => self.error(error),
+                }
+            }
+            Some(SharedPathAction::ConfirmFileRelink(relative)) => {
+                self.relink_file_confirmation = Some((index, relative));
+            }
+            None => {}
+        }
+    }
+
+    fn relink_file_confirmation_window(&mut self, context: &egui::Context) {
+        let Some((index, relative)) = self.relink_file_confirmation.clone() else {
+            return;
+        };
+        let Some(worktree) = self.worktrees.get(index) else {
+            self.relink_file_confirmation = None;
+            return;
+        };
+        let branch = worktree.branch_name().unwrap_or("Detached HEAD").to_owned();
+        let worktree_path = worktree.path.clone();
+        let destination = worktree_path.join(&relative);
+        let source = self.settings.repository_path.join(&relative);
+        let mut open = true;
+        let mut replace = false;
+        let mut cancel = false;
+        egui::Window::new("Replace changed shared file?")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(520.0)
+            .show(context, |ui| {
+                ui.label(
+                    RichText::new(format!("{relative} differs in {branch}."))
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(8.0);
+                ui.label("Relinking will replace the worktree file with the primary checkout's version. Worktree-only changes to this file will be lost.");
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("Primary: {}", source.display())).color(TEXT_MUTED));
+                ui.label(
+                    RichText::new(format!("Worktree: {}", destination.display()))
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new("Replace and relink").fill(DANGER)).clicked() {
+                        replace = true;
+                    }
+                    if secondary_button(ui, "Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if !open || cancel {
+            self.relink_file_confirmation = None;
+        } else if replace {
+            self.relink_file_confirmation = None;
+            match relink_shared_file_hardlink(
+                &self.settings.repository_path,
+                &worktree_path,
+                &relative,
+            ) {
+                Ok(()) => self.info(format!("Re-linked {relative} to the primary checkout")),
+                Err(error) => self.error(error),
+            }
         }
     }
 
@@ -1228,6 +1392,8 @@ impl eframe::App for ParallelDevApp {
         let context = ui.ctx().clone();
         self.settings_window(&context);
         self.create_window(&context);
+        self.shared_paths_window(&context);
+        self.relink_file_confirmation_window(&context);
         self.force_stop_window(&context);
     }
 }
@@ -1261,7 +1427,7 @@ fn environment_card(
                             if state.primary { "PRIMARY" } else { "WORKTREE" },
                             if state.primary { ACCENT } else { TEXT_MUTED },
                         );
-                        if state.shared_directories {
+                        if state.has_shared_paths {
                             badge(ui, "SHARED DEPS", SUCCESS);
                         }
                     });
@@ -1328,10 +1494,10 @@ fn environment_card(
                             ui.close();
                         }
                         if !state.primary
-                            && !state.shared_directories
-                            && ui.button("Link shared dependencies").clicked()
+                            && state.shared_paths_configured
+                            && ui.button("Manage shared paths…").clicked()
                         {
-                            action = Some(UiAction::LinkDependencies(index));
+                            action = Some(UiAction::ManageSharedPaths(index));
                             ui.close();
                         }
                         if state.running
@@ -1362,6 +1528,50 @@ fn environment_card(
             });
         });
     action
+}
+
+fn shared_directory_state(
+    primary: &Path,
+    worktree: &Path,
+    relative: &str,
+) -> (&'static str, Color32, bool) {
+    if !primary.join(relative).is_dir() {
+        return ("Missing in primary", DANGER, false);
+    }
+    if has_shared_directory_junctions(worktree, &[relative.to_owned()]) {
+        return ("Linked", SUCCESS, false);
+    }
+    match std::fs::symlink_metadata(worktree.join(relative)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ("Not linked", WARNING, true),
+        Err(_) => ("Cannot inspect", DANGER, false),
+        Ok(_) => ("Path already exists", DANGER, false),
+    }
+}
+
+fn shared_file_state(primary: &Path, worktree: &Path, relative: &str) -> SharedFileState {
+    let source = primary.join(relative);
+    let destination = worktree.join(relative);
+    if !source.is_file() {
+        return SharedFileState::MissingPrimary;
+    }
+    match std::fs::symlink_metadata(&destination) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return SharedFileState::NotLinked;
+        }
+        Err(_) => return SharedFileState::Unavailable,
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return SharedFileState::TargetConflict;
+        }
+        Ok(_) => {}
+    }
+    if has_shared_file_hardlinks(primary, worktree, &[relative.to_owned()]) {
+        return SharedFileState::Linked;
+    }
+    match shared_file_contents_match(&source, &destination) {
+        Ok(true) => SharedFileState::SameContent,
+        Ok(false) => SharedFileState::Diverged,
+        Err(_) => SharedFileState::Unavailable,
+    }
 }
 
 impl SettingsForm {

@@ -42,6 +42,8 @@ Settings uses native folder pickers for repository/worktree/build directories an
 
 Settings lets you add shared folders and individual files with native pickers. When creating an environment, folders use NTFS junctions and individual files use hard links. File links require the primary checkout and worktree to be on the same volume. This is useful for immutable dependency trees or runtime libraries such as `ThirdParty\Runtime` and `Bin\runtime.dll`; keep build outputs and generated directories private to each worktree. Linked files and folders are the same underlying data in both worktrees.
 
+Use `More → Manage shared paths…` on a worktree to inspect each configured link. If a file was replaced or changed in that worktree, ParallelDev marks it as diverged; relinking asks for confirmation before replacing the worktree copy with the primary checkout's file.
+
 Runtime logs are written directly beside the executable: daily `ParallelDev-YYYYMMDD.log` files and per-build `Build-*.log` files. The executable directory therefore must be writable.
 
 See [verification](docs/verification.md), [device-map findings](docs/device-map-findings.md), and [application behavior](docs/application-behavior.md) for implementation details.
