@@ -158,4 +158,28 @@ mod tests {
         settings.shared_directories = vec![r"ThirdParty\Runtime".to_owned()];
         assert!(validate(&settings).is_ok());
     }
+
+    #[test]
+    fn shared_files_must_be_relative_and_must_not_overlap_directories() {
+        let mut settings = AppSettings {
+            shared_files: vec![r"Bin\runtime.dll".to_owned()],
+            ..AppSettings::default()
+        };
+        assert!(validate(&settings).is_ok());
+
+        settings.shared_files = vec![r"..\outside.dll".to_owned()];
+        assert!(validate(&settings).is_err());
+
+        settings.shared_files = vec![r"ThirdParty\Runtime\runtime.dll".to_owned()];
+        settings.shared_directories = vec![r"ThirdParty\Runtime".to_owned()];
+        assert!(validate(&settings).is_err());
+    }
+
+    #[test]
+    fn older_settings_without_shared_files_use_empty_list() {
+        let settings: AppSettings = serde_json::from_str("{}").unwrap();
+
+        assert!(settings.shared_files.is_empty());
+        assert_eq!(settings.shared_directories, ["node_modules"]);
+    }
 }

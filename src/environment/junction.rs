@@ -47,13 +47,8 @@ pub fn create_shared_directory_junctions(
                     format!("{} already exists", destination.display()),
                 ));
             }
-            if let Some(parent) = destination.parent()
-                && !parent.is_dir()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("parent directory {} does not exist", parent.display()),
-                ));
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)?;
             }
             junction::create(&source, &destination)?;
             Ok(true)
@@ -301,4 +296,148 @@ fn same_file(left: impl AsRef<Path>, right: impl AsRef<Path>) -> io::Result<bool
     }
 
     Ok(identity(left.as_ref())? == identity(right.as_ref())?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempTree(PathBuf);
+
+    impl TempTree {
+        fn new() -> Self {
+            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("ParallelDev-Link-Test-{}-{id}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn creates_and_removes_shared_directory_junction_without_touching_source() {
+        let temp = TempTree::new();
+        let primary = temp.path().join("primary");
+        let worktree = temp.path().join("worktree");
+        let relative = vec![r"ThirdParty\Runtime".to_owned()];
+        fs::create_dir_all(primary.join(&relative[0])).unwrap();
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(primary.join(&relative[0]).join("runtime.dll"), b"runtime").unwrap();
+
+        let created = create_shared_directory_junctions(&primary, &worktree, &relative).unwrap();
+
+        assert_eq!(created, vec![worktree.join(&relative[0])]);
+        assert!(has_shared_directory_junctions(&worktree, &relative));
+        assert_eq!(
+            fs::read(worktree.join(&relative[0]).join("runtime.dll")).unwrap(),
+            b"runtime"
+        );
+        assert_eq!(
+            remove_shared_directory_junctions(&worktree, &relative).unwrap(),
+            created
+        );
+        assert!(!worktree.join(&relative[0]).exists());
+        assert!(primary.join(&relative[0]).join("runtime.dll").exists());
+    }
+
+    #[test]
+    fn failed_directory_link_rolls_back_only_junctions_created_by_the_call() {
+        let temp = TempTree::new();
+        let primary = temp.path().join("primary");
+        let worktree = temp.path().join("worktree");
+        let directories = vec!["first".to_owned(), "second".to_owned()];
+        fs::create_dir_all(primary.join("first")).unwrap();
+        fs::create_dir_all(primary.join("second")).unwrap();
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(worktree.join("second"), b"user data").unwrap();
+
+        assert!(create_shared_directory_junctions(&primary, &worktree, &directories).is_err());
+
+        assert!(!junction::exists(worktree.join("first")).unwrap());
+        assert_eq!(fs::read(worktree.join("second")).unwrap(), b"user data");
+    }
+
+    #[test]
+    fn links_identical_existing_file_and_unlinks_without_removing_primary() {
+        let temp = TempTree::new();
+        let primary = temp.path().join("primary");
+        let worktree = temp.path().join("worktree");
+        let relative = vec![r"Bin\runtime.dll".to_owned()];
+        fs::create_dir_all(primary.join("Bin")).unwrap();
+        fs::create_dir_all(worktree.join("Bin")).unwrap();
+        fs::write(primary.join(&relative[0]), b"runtime-v1").unwrap();
+        fs::write(worktree.join(&relative[0]), b"runtime-v1").unwrap();
+
+        let created = create_shared_file_hardlinks(&primary, &worktree, &relative).unwrap();
+
+        assert_eq!(created, vec![worktree.join(&relative[0])]);
+        assert!(has_shared_file_hardlinks(&primary, &worktree, &relative));
+        assert_eq!(
+            remove_shared_file_hardlinks(&primary, &worktree, &relative).unwrap(),
+            created
+        );
+        assert!(!worktree.join(&relative[0]).exists());
+        assert_eq!(fs::read(primary.join(&relative[0])).unwrap(), b"runtime-v1");
+        assert!(!has_shared_file_hardlinks(&primary, &worktree, &relative));
+    }
+
+    #[test]
+    fn refuses_different_existing_file_without_modifying_it() {
+        let temp = TempTree::new();
+        let primary = temp.path().join("primary");
+        let worktree = temp.path().join("worktree");
+        let relative = vec!["runtime.dll".to_owned()];
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(primary.join(&relative[0]), b"primary version").unwrap();
+        fs::write(worktree.join(&relative[0]), b"worktree version").unwrap();
+
+        let result = create_shared_file_hardlinks(&primary, &worktree, &relative);
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(worktree.join(&relative[0])).unwrap(),
+            b"worktree version"
+        );
+        assert!(!has_shared_file_hardlinks(&primary, &worktree, &relative));
+    }
+
+    #[test]
+    fn failed_file_link_rolls_back_earlier_links_and_preserves_conflict() {
+        let temp = TempTree::new();
+        let primary = temp.path().join("primary");
+        let worktree = temp.path().join("worktree");
+        let files = vec!["first.dll".to_owned(), "conflict.dll".to_owned()];
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(primary.join("first.dll"), b"first").unwrap();
+        fs::write(primary.join("conflict.dll"), b"primary").unwrap();
+        fs::write(worktree.join("conflict.dll"), b"worktree").unwrap();
+
+        assert!(create_shared_file_hardlinks(&primary, &worktree, &files).is_err());
+
+        assert!(!worktree.join("first.dll").exists());
+        assert_eq!(
+            fs::read(worktree.join("conflict.dll")).unwrap(),
+            b"worktree"
+        );
+        assert!(!has_shared_file_hardlinks(
+            &primary,
+            &worktree,
+            &["first.dll".to_owned()]
+        ));
+    }
 }
