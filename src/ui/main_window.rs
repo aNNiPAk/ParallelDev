@@ -237,7 +237,8 @@ impl Dashboard {
         for (name, icon) in [
             ("Delphi", IconName::Code),
             ("Terminal", IconName::Terminal),
-            ("VS Code", IconName::Code),
+            ("VS Code Client", IconName::Code),
+            ("VS Code Server", IconName::Code),
         ] {
             let path = environment.path.clone();
             let sender = self.workspace.commands.clone();
@@ -290,6 +291,10 @@ impl Dashboard {
         let more = Button::new(SharedString::from(format!("{}-more", path.display())))
             .icon(IconName::Ellipsis).accessibility_label("More environment actions").small().ghost().tooltip("Actions, logs and environment tools")
             .dropdown_menu(move |mut menu, _, _| {
+                let root_path = path.clone();
+                let root_sender = sender.clone();
+                menu = menu.item(PopupMenuItem::new("VS Code · repository root").icon(IconName::Code)
+                    .on_click(move |_, _, _| { let _ = root_sender.send(WorkspaceCommand::Launch(root_path.clone(), "VS Code".into())); }));
                 for action in &configured {
                     let sender = sender.clone();
                     let path = path.clone();
@@ -835,6 +840,59 @@ fn path_input(
     )
 }
 
+fn editor_folder_input(
+    state: &Entity<InputState>,
+    repository: &Entity<InputState>,
+    id: &'static str,
+) -> impl IntoElement {
+    let state = state.clone();
+    let repository = repository.clone();
+    h_flex().gap_2().child(Input::new(&state).w_full()).child(
+        Button::new(id)
+            .icon(IconName::FolderOpen)
+            .accessibility_label("Choose VS Code project folder")
+            .tooltip("Choose a folder inside the repository")
+            .on_click(move |_, window, cx| {
+                let repository = PathBuf::from(value(&repository, cx));
+                let dialog = rfd::AsyncFileDialog::new()
+                    .set_parent(window)
+                    .set_directory(&repository);
+                let state = state.downgrade();
+                window
+                    .spawn(cx, async move |cx| {
+                        let Some(selected) = dialog.pick_folder().await else {
+                            return;
+                        };
+                        let relative = repository
+                            .canonicalize()
+                            .and_then(|root| {
+                                selected.path().canonicalize().and_then(|path| {
+                                    path.strip_prefix(root).map(Path::to_path_buf).map_err(|_| {
+                                        std::io::Error::other(
+                                            "Choose a folder inside the repository",
+                                        )
+                                    })
+                                })
+                            })
+                            .map_err(|error| error.to_string())
+                            .and_then(|path| {
+                                crate::settings::editor_relative_directory(&path.to_string_lossy())
+                                    .map_err(|error| error.to_string())
+                            });
+                        let _ = cx.update(|window, cx| match relative {
+                            Ok(path) => {
+                                let _ = state.update(cx, |input, cx| {
+                                    input.set_value(path.display().to_string(), window, cx)
+                                });
+                            }
+                            Err(error) => window.push_notification(Notification::error(error), cx),
+                        });
+                    })
+                    .detach();
+            }),
+    )
+}
+
 fn finish_path_pick(
     state: &Entity<InputState>,
     window: &mut Window,
@@ -875,6 +933,8 @@ struct SettingsView {
     delphi: Entity<InputState>,
     delphi_args: Entity<InputState>,
     code: Entity<InputState>,
+    code_client: Entity<InputState>,
+    code_server: Entity<InputState>,
     terminal: Entity<InputState>,
     actions: Vec<CommandAction>,
     directories: Vec<String>,
@@ -901,6 +961,8 @@ impl SettingsView {
             delphi: input(delphi.executable_path.display().to_string(), window, cx),
             delphi_args: input(delphi.arguments, window, cx),
             code: input(code.executable_path.display().to_string(), window, cx),
+            code_client: input(settings.vs_code_client_directory.clone(), window, cx),
+            code_server: input(settings.vs_code_server_directory.clone(), window, cx),
             terminal: input(terminal.executable_path.display().to_string(), window, cx),
             actions: settings.actions.clone(),
             directories: settings.shared_directories.clone(),
@@ -924,6 +986,8 @@ impl SettingsView {
             .to_ascii_uppercase();
         settings.default_base_branch = value(&self.base, cx);
         settings.git_executable = PathBuf::from(value(&self.git, cx).trim());
+        settings.vs_code_client_directory = value(&self.code_client, cx).trim().to_owned();
+        settings.vs_code_server_directory = value(&self.code_server, cx).trim().to_owned();
         let root = format!("{}:\\", settings.virtual_drive_letter);
         for (name, executable, arguments) in [
             (
@@ -1105,6 +1169,28 @@ impl Render for SettingsView {
                             false,
                             "code-picker",
                         )))
+                        .child(
+                            field()
+                                .label("VS Code Client folder")
+                                .description("Relative to each worktree, for example Client")
+                                .child(editor_folder_input(
+                                    &self.code_client,
+                                    &self.repository,
+                                    "code-client-picker",
+                                )),
+                        )
+                        .child(
+                            field()
+                                .label("VS Code Server folder")
+                                .description(
+                                    "Relative to each worktree, for example Server or Backend",
+                                )
+                                .child(editor_folder_input(
+                                    &self.code_server,
+                                    &self.repository,
+                                    "code-server-picker",
+                                )),
+                        )
                         .child(field().label("Terminal").child(path_input(
                             &self.terminal,
                             false,
@@ -1523,6 +1609,87 @@ mod tests {
             .unwrap();
         drop(state);
         task.await;
+    }
+
+    #[gpui_kit::test]
+    fn editor_buttons_send_distinct_targets_and_settings_save_relative_folders(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::app::{EnvironmentView, Snapshot, WorkspaceCommand};
+        let (sender, requests) = std::sync::mpsc::channel();
+        let (_updates, snapshots) = std::sync::mpsc::channel();
+        let path = std::path::PathBuf::from("C:/fixture");
+        let snapshot = Snapshot {
+            environments: vec![EnvironmentView {
+                path: path.clone(),
+                branch: "master".into(),
+                primary: true,
+                processes: 0,
+                builds: 0,
+                git: None,
+                shared: (0, 0, 0),
+                latest_build: None,
+                results: Default::default(),
+                shared_paths: Vec::new(),
+            }],
+            ..Snapshot::default()
+        };
+        let (handle, _) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|_| Dashboard {
+                    workspace: crate::app::WorkspaceClient {
+                        commands: sender,
+                        updates: snapshots,
+                    },
+                    snapshot,
+                    last_revision: 0,
+                    confirmed_stop: None,
+                    initial_notice: true,
+                })
+            })
+            .unwrap()
+        });
+        for target in ["VS Code Client", "VS Code Server"] {
+            cx.update_window(handle, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.click(
+                    gpui_kit::SharedString::from(format!("{}-{target}", path.display())),
+                    cx,
+                );
+            })
+            .unwrap();
+            match requests.try_recv().unwrap() {
+                WorkspaceCommand::Launch(selected, name) => {
+                    assert_eq!(selected, path);
+                    assert_eq!(name, target);
+                }
+                _ => panic!("wrong editor command"),
+            }
+        }
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| super::SettingsView::new(Default::default(), window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.tab = 1;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+            assert!(window.find("code-client-picker").visible());
+            assert!(window.find("code-server-picker").visible());
+            let client = view.read(cx).code_client.clone();
+            let server = view.read(cx).code_server.clone();
+            client.update(cx, |input, cx| input.set_value("./Frontend", window, cx));
+            server.update(cx, |input, cx| input.set_value("Backend", window, cx));
+            let settings = view.read(cx).settings(cx).unwrap();
+            assert_eq!(settings.vs_code_client_directory, "./Frontend");
+            assert_eq!(settings.vs_code_server_directory, "Backend");
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

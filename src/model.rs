@@ -85,6 +85,8 @@ pub struct AppSettings {
     pub shared_directories: Vec<String>,
     pub shared_files: Vec<String>,
     pub applications: Vec<ApplicationProfile>,
+    pub vs_code_client_directory: String,
+    pub vs_code_server_directory: String,
     pub build: BuildProfile,
     pub actions: Vec<CommandAction>,
 }
@@ -100,6 +102,8 @@ impl Default for AppSettings {
             shared_directories: vec!["node_modules".to_owned()],
             shared_files: Vec::new(),
             applications: Vec::new(),
+            vs_code_client_directory: "Client".into(),
+            vs_code_server_directory: "Server".into(),
             build: BuildProfile::default(),
             actions: vec![CommandAction::default()],
         }

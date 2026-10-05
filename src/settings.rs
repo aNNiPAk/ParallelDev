@@ -86,6 +86,8 @@ fn sync_legacy_build(settings: &mut AppSettings) {
 }
 
 pub fn validate(settings: &AppSettings) -> SettingsResult<()> {
+    editor_relative_directory(&settings.vs_code_client_directory)?;
+    editor_relative_directory(&settings.vs_code_server_directory)?;
     if !settings.virtual_drive_letter.is_ascii_alphabetic() {
         return Err("virtual drive letter must be A-Z".into());
     }
@@ -134,6 +136,22 @@ pub fn validate(settings: &AppSettings) -> SettingsResult<()> {
     Ok(())
 }
 
+pub fn editor_relative_directory(value: &str) -> SettingsResult<PathBuf> {
+    let path = Path::new(value.trim());
+    let mut relative = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => relative.push(part),
+            Component::CurDir => {}
+            _ => return Err("VS Code folder must be relative and inside the repository".into()),
+        }
+    }
+    if relative.as_os_str().is_empty() {
+        return Err("VS Code folder is required (for example Client or Server)".into());
+    }
+    Ok(relative)
+}
+
 fn validate_relative_shared_path(value: &str) -> SettingsResult<()> {
     let directory = value.trim();
     let path = Path::new(directory);
@@ -174,6 +192,30 @@ fn absolute(path: &Path) -> SettingsResult<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_folders_default_for_old_settings_and_round_trip() {
+        let mut settings: AppSettings =
+            serde_json::from_str(r#"{"RepositoryPath":"D:\\Project"}"#).unwrap();
+        assert_eq!(settings.vs_code_client_directory, "Client");
+        assert_eq!(settings.vs_code_server_directory, "Server");
+        settings.vs_code_client_directory = "./Frontend App".into();
+        settings.vs_code_server_directory = "Backend".into();
+        validate(&settings).unwrap();
+        let restored: AppSettings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(restored, settings);
+        for invalid in ["", ".", "../Server", "C:/Server", "/Server"] {
+            assert!(
+                editor_relative_directory(invalid).is_err(),
+                "accepted {invalid}"
+            );
+        }
+        assert_eq!(
+            editor_relative_directory("./Client").unwrap(),
+            PathBuf::from("Client")
+        );
+    }
 
     #[test]
     fn settings_round_trip() {

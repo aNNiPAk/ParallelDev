@@ -571,18 +571,21 @@ impl Workspace {
 
     fn launch_named(&mut self, index: usize, name: &str, output: Option<PathBuf>) -> AnyResult<()> {
         let environment = self.environment(index)?;
-        let mut profile = self
-            .settings
-            .application(name)
-            .cloned()
-            .ok_or_else(|| format!("Configure {name} executable in Settings"))?;
+        let mut profile = if matches!(name, "VS Code Client" | "VS Code Server") {
+            vs_code_folder_profile(&self.settings, &environment, name)?
+        } else {
+            self.settings
+                .application(name)
+                .cloned()
+                .ok_or_else(|| format!("Configure {name} executable in Settings"))?
+        };
         if profile.executable_path.as_os_str().is_empty() {
             return Err(format!("Configure {name} executable in Settings").into());
         }
         if profile.working_directory.trim().is_empty() {
             profile.working_directory = format!("{}:\\", self.settings.virtual_drive_letter);
         }
-        if name.eq_ignore_ascii_case("VS Code") {
+        if matches!(name, "VS Code" | "VS Code Client" | "VS Code Server") {
             prepare_vs_code_profile(&mut profile, &environment)?;
         }
         let path_key = key(&environment.worktree_path);
@@ -974,10 +977,13 @@ fn prepare_vs_code_profile(
     environment: &DevelopmentEnvironment,
 ) -> AnyResult<()> {
     let local = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not defined")?;
-    let user_data = PathBuf::from(local)
+    let mut user_data = PathBuf::from(local)
         .join("ParallelDev")
         .join("VSCode")
         .join(safe_directory_name(&environment.branch_name));
+    if profile.name != "VS Code" {
+        user_data = user_data.join(safe_directory_name(&profile.name));
+    }
     std::fs::create_dir_all(&user_data)?;
     let target = if profile.arguments.trim().is_empty() {
         format!("{}:\\", environment.virtual_drive_letter)
@@ -990,6 +996,36 @@ fn prepare_vs_code_profile(
         target
     );
     Ok(())
+}
+
+fn vs_code_folder_profile(
+    settings: &AppSettings,
+    environment: &DevelopmentEnvironment,
+    name: &str,
+) -> AnyResult<ApplicationProfile> {
+    let configured = match name {
+        "VS Code Client" => &settings.vs_code_client_directory,
+        "VS Code Server" => &settings.vs_code_server_directory,
+        _ => return Err("Unknown VS Code folder target".into()),
+    };
+    let relative = crate::settings::editor_relative_directory(configured)?;
+    if !environment.worktree_path.join(&relative).is_dir() {
+        return Err(format!(
+            "Folder {} is missing in worktree {}",
+            relative.display(),
+            environment.worktree_path.display()
+        )
+        .into());
+    }
+    let mut profile = settings
+        .application("VS Code")
+        .cloned()
+        .ok_or("Configure VS Code / Insiders executable in Settings")?;
+    let target = PathBuf::from(format!("{}:\\", environment.virtual_drive_letter)).join(relative);
+    profile.name = name.to_owned();
+    profile.arguments = quote_argument(&target).to_string_lossy().into_owned();
+    profile.working_directory = target.to_string_lossy().into_owned();
+    Ok(profile)
 }
 
 fn apply_runtime_defaults(settings: &mut AppSettings) {
@@ -1122,6 +1158,60 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn vs_code_opens_client_server_in_separate_profiles_and_checks_each_worktree() {
+        let worktree = TempWorktree::new();
+        std::fs::create_dir_all(worktree.0.join("Server App")).unwrap();
+        let mut settings = AppSettings {
+            vs_code_server_directory: "./Server App".into(),
+            ..AppSettings::default()
+        };
+        settings.set_application(ApplicationProfile {
+            name: "VS Code".into(),
+            executable_path: "Code - Insiders.exe".into(),
+            arguments: "R:\\".into(),
+            working_directory: "R:\\".into(),
+        });
+        let mut environment = DevelopmentEnvironment {
+            branch_name: "fix/editor-folder-test".into(),
+            worktree_path: worktree.0.clone(),
+            is_primary_worktree: false,
+            status: EnvironmentStatus::Stopped,
+            virtual_drive_letter: 'R',
+        };
+        let mut client = vs_code_folder_profile(&settings, &environment, "VS Code Client").unwrap();
+        let mut server = vs_code_folder_profile(&settings, &environment, "VS Code Server").unwrap();
+        assert_eq!(client.working_directory, r"R:\Client");
+        assert_eq!(server.working_directory, r"R:\Server App");
+        assert_eq!(server.arguments, "\"R:\\Server App\"");
+        assert_eq!(
+            client.executable_path,
+            settings.application("VS Code").unwrap().executable_path
+        );
+        prepare_vs_code_profile(&mut client, &environment).unwrap();
+        prepare_vs_code_profile(&mut server, &environment).unwrap();
+        assert!(client.arguments.contains("--new-window --user-data-dir"));
+        assert!(client.arguments.contains("VS Code Client"));
+        assert!(server.arguments.contains("VS Code Server"));
+        assert_ne!(client.arguments, server.arguments);
+        let other_worktree = TempWorktree::new();
+        environment.worktree_path = other_worktree.0.clone();
+        assert!(
+            vs_code_folder_profile(&settings, &environment, "VS Code Server")
+                .unwrap_err()
+                .to_string()
+                .contains("missing in worktree")
+        );
+        environment.virtual_drive_letter = 'S';
+        assert_eq!(
+            vs_code_folder_profile(&settings, &environment, "VS Code Client")
+                .unwrap()
+                .working_directory,
+            r"S:\Client"
+        );
+        assert_eq!(settings.application("VS Code").unwrap().arguments, "R:\\");
     }
 
     #[test]
