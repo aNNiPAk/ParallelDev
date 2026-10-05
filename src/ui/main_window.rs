@@ -809,24 +809,55 @@ fn path_input(
             .tooltip("Browse")
             .on_click(move |_, window, cx| {
                 let current = value(&state, cx);
-                let mut dialog = rfd::FileDialog::new();
+                let mut dialog = rfd::AsyncFileDialog::new().set_parent(window);
                 if let Some(parent) = Path::new(&current).parent().filter(|path| path.is_dir()) {
                     dialog = dialog.set_directory(parent);
                 }
-                let selected = if folder {
-                    dialog.pick_folder()
-                } else {
-                    dialog
-                        .add_filter("Programs and scripts", &["exe", "cmd", "bat", "com"])
-                        .pick_file()
-                };
-                if let Some(path) = selected {
-                    state.update(cx, |state, cx| {
-                        state.set_value(path.display().to_string(), window, cx)
-                    });
-                }
+                // The native modal loop must not re-enter GPUI while its App is borrowed.
+                // rfd's async Windows backend runs the dialog on a separate COM thread.
+                finish_path_pick(&state, window, cx, async move {
+                    let selected = if folder {
+                        dialog.pick_folder().await
+                    } else {
+                        dialog
+                            .add_filter("Programs and scripts", &["exe", "cmd", "bat", "com"])
+                            .pick_file()
+                            .await
+                    };
+                    selected.map(|handle| handle.path().to_path_buf())
+                })
+                .detach();
             }),
     )
+}
+
+fn finish_path_pick(
+    state: &Entity<InputState>,
+    window: &mut Window,
+    cx: &mut App,
+    selection: impl std::future::Future<Output = Option<PathBuf>> + 'static,
+) -> Task<()> {
+    let state = state.downgrade();
+    window.spawn(cx, async move |cx| {
+        crate::logging::write("Debug", "PathPicker", "Opening native path picker");
+        let selected = selection.await;
+        crate::logging::write(
+            "Debug",
+            "PathPicker",
+            if selected.is_some() {
+                "Path selected"
+            } else {
+                "Picker cancelled or unavailable"
+            },
+        );
+        if let Some(path) = selected {
+            let _ = cx.update(|window, cx| {
+                let _ = state.update(cx, |state, cx| {
+                    state.set_value(path.display().to_string(), window, cx)
+                });
+            });
+        }
+    })
 }
 
 struct SettingsView {
@@ -956,46 +987,64 @@ impl SettingsView {
     }
     fn pick_shared(&mut self, file: bool, window: &mut Window, cx: &mut Context<Self>) {
         let repository = PathBuf::from(value(&self.repository, cx));
-        let dialog = rfd::FileDialog::new().set_directory(&repository);
-        let selected = if file {
-            dialog
-                .add_filter("Runtime libraries", &["dll", "bpl", "ocx", "lib"])
-                .add_filter("All files", &["*"])
-                .pick_file()
-        } else {
-            dialog.pick_folder()
-        };
-        if let Some(selected) = selected {
-            let relative = repository
-                .canonicalize()
-                .and_then(|root| selected.canonicalize().map(|path| (root, path)))
-                .ok()
-                .and_then(|(root, path)| {
-                    path.strip_prefix(root)
-                        .ok()
-                        .filter(|path| !path.as_os_str().is_empty())
-                        .map(|path| path.to_string_lossy().into_owned())
-                });
-            if let Some(relative) = relative {
-                let entries = if file {
-                    &mut self.files
-                } else {
-                    &mut self.directories
-                };
-                if !entries
-                    .iter()
-                    .any(|entry| entry.eq_ignore_ascii_case(&relative))
-                {
-                    entries.push(relative);
-                }
-                cx.notify();
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_parent(window)
+            .set_directory(&repository);
+        cx.spawn_in(window, async move |view, cx| {
+            crate::logging::write("Debug", "PathPicker", "Opening native shared path picker");
+            let selected = if file {
+                dialog
+                    .add_filter("Runtime libraries", &["dll", "bpl", "ocx", "lib"])
+                    .add_filter("All files", &["*"])
+                    .pick_file()
+                    .await
             } else {
-                window.push_notification(
-                    Notification::error("Choose a path inside the primary repository"),
-                    cx,
-                );
+                dialog.pick_folder().await
+            };
+            crate::logging::write(
+                "Debug",
+                "PathPicker",
+                if selected.is_some() {
+                    "Shared path selected"
+                } else {
+                    "Picker cancelled or unavailable"
+                },
+            );
+            if let Some(selected) = selected {
+                let relative = repository
+                    .canonicalize()
+                    .and_then(|root| selected.path().canonicalize().map(|path| (root, path)))
+                    .ok()
+                    .and_then(|(root, path)| {
+                        path.strip_prefix(root)
+                            .ok()
+                            .filter(|path| !path.as_os_str().is_empty())
+                            .map(|path| path.to_string_lossy().into_owned())
+                    });
+                let _ = view.update_in(cx, |view, window, cx| {
+                    if let Some(relative) = relative {
+                        let entries = if file {
+                            &mut view.files
+                        } else {
+                            &mut view.directories
+                        };
+                        if !entries
+                            .iter()
+                            .any(|entry| entry.eq_ignore_ascii_case(&relative))
+                        {
+                            entries.push(relative);
+                        }
+                        cx.notify();
+                    } else {
+                        window.push_notification(
+                            Notification::error("Choose a path inside the primary repository"),
+                            cx,
+                        );
+                    }
+                });
             }
-        }
+        })
+        .detach();
     }
 }
 impl Render for SettingsView {
@@ -1401,7 +1450,7 @@ impl Render for SharedView {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppAssets, CreateView, Dashboard, form_footer};
+    use super::{AppAssets, CreateView, Dashboard, finish_path_pick, form_footer, input, value};
     use gpui_kit::component::WindowExt;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
@@ -1415,6 +1464,57 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div()
         }
+    }
+
+    #[gpui_kit::test]
+    async fn path_picker_selection_cancel_and_closed_form_are_safe(cx: &mut TestAppContext) {
+        let (handle, _) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| DialogHost))
+                .unwrap()
+        });
+        let state = cx
+            .update_window(handle, |_, window, cx| input("original", window, cx))
+            .unwrap();
+        let selected = std::path::PathBuf::from("C:/fixture/worktrees");
+        let task = cx
+            .update_window(handle, |_, window, cx| {
+                let task = finish_path_pick(
+                    &state,
+                    window,
+                    cx,
+                    std::future::ready(Some(selected.clone())),
+                );
+                assert_eq!(
+                    value(&state, cx),
+                    "original",
+                    "picker completion must be deferred"
+                );
+                task
+            })
+            .unwrap();
+        task.await;
+        cx.update(|cx| assert_eq!(value(&state, cx), selected.display().to_string()));
+        let task = cx
+            .update_window(handle, |_, window, cx| {
+                finish_path_pick(&state, window, cx, std::future::ready(None))
+            })
+            .unwrap();
+        task.await;
+        cx.update(|cx| {
+            assert_eq!(
+                value(&state, cx),
+                selected.display().to_string(),
+                "cancel must preserve input"
+            )
+        });
+        let task = cx
+            .update_window(handle, |_, window, cx| {
+                finish_path_pick(&state, window, cx, std::future::ready(Some(selected)))
+            })
+            .unwrap();
+        drop(state);
+        task.await;
     }
 
     #[gpui_kit::test]

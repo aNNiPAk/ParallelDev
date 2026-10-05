@@ -16,6 +16,7 @@ fn main() {
     if let Err(error) = logging::initialize() {
         eprintln!("ParallelDev could not initialize logging: {error}");
     }
+    logging::install_panic_hook();
     let arguments: Vec<_> = std::env::args_os().collect();
     if arguments.len() == 3 && arguments[1] == "--scenario-test" {
         if let Err(error) = verification::run_worktree_scenario(std::path::Path::new(&arguments[2]))

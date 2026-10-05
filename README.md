@@ -54,6 +54,6 @@ Settings lets you add shared folders and individual files with native pickers. W
 
 Use the environment menu's `Shared paths…` item to inspect configured links. An existing worktree copy is distinguished from a linked file; relinking asks for confirmation before replacing it with the primary checkout's file. Divergent replacements are recorded in the diagnostic log.
 
-Runtime logs are written directly beside the executable: daily `ParallelDev-YYYYMMDD.log` files and per-action `ActionName-*.log` files. The executable directory therefore must be writable.
+Runtime logs are written directly beside the executable: daily `ParallelDev-YYYYMMDD.log` files and per-action `ActionName-*.log` files. The executable directory therefore must be writable. Rust panics record their message, source location and backtrace before termination. Native file/folder pickers run asynchronously on a separate Windows COM thread; their opening and completion/cancellation are recorded in the daily log.
 
 See [verification](docs/verification.md), [device-map findings](docs/device-map-findings.md), and [application behavior](docs/application-behavior.md) for implementation details.
