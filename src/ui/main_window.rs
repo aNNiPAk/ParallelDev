@@ -15,7 +15,7 @@ use gpui_kit::component::{
     input::{Input, InputState},
     menu::{DropdownMenu, PopupMenuItem},
     notification::Notification,
-    select::{Select, SelectState},
+    select::{Select, SelectEvent, SelectState},
     tab::{Tab, TabBar},
     tag::Tag,
     v_flex,
@@ -191,8 +191,7 @@ impl Dashboard {
 
     fn create(&self, quick: bool, window: &mut Window, cx: &mut Context<Self>) {
         let sender = self.workspace.commands.clone();
-        let settings = self.snapshot.settings.clone();
-        let form = cx.new(|cx| CreateView::new(&settings, quick, window, cx));
+        let form = cx.new(|cx| CreateView::new(&self.snapshot, quick, window, cx));
         window.open_dialog(cx, move |dialog, _, _| {
             let sender = sender.clone();
             let save = form.clone();
@@ -209,7 +208,18 @@ impl Dashboard {
                 .on_ok(move |_, window, cx| {
                     let request = save.read(cx).request(cx);
                     if request.branch.trim().is_empty() || request.branch.trim() == "fix/" {
-                        window.push_notification(Notification::error("Enter a branch name"), cx);
+                        window.push_notification(
+                            Notification::error(if request.mode == CreateMode::Existing {
+                                "Select an existing branch"
+                            } else {
+                                "Enter a branch name"
+                            }),
+                            cx,
+                        );
+                        return false;
+                    }
+                    if request.mode == CreateMode::New && request.base.is_empty() {
+                        window.push_notification(Notification::error("Select a base branch"), cx);
                         return false;
                     }
                     let _ = sender.send(WorkspaceCommand::Create(request));
@@ -613,54 +623,116 @@ fn value(input: &Entity<InputState>, cx: &App) -> String {
 
 struct CreateView {
     branch: Entity<InputState>,
-    base: Entity<InputState>,
+    existing: Entity<SelectState<Vec<SharedString>>>,
+    base: Entity<SelectState<Vec<SharedString>>>,
     path: Entity<InputState>,
     mode: Entity<SelectState<Vec<SharedString>>>,
     quick: bool,
     shared: bool,
     start: bool,
     delphi: bool,
+    no_available_branches: bool,
+    _mode_subscription: Subscription,
 }
 impl CreateView {
-    fn new(
-        settings: &AppSettings,
-        quick: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    fn new(snapshot: &Snapshot, quick: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let settings = &snapshot.settings;
+        let available = snapshot
+            .branches
+            .iter()
+            .filter(|branch| {
+                !snapshot
+                    .environments
+                    .iter()
+                    .any(|environment| environment.branch == **branch)
+            })
+            .cloned()
+            .map(SharedString::from)
+            .collect::<Vec<_>>();
+        let no_available_branches = available.is_empty();
+        let mut bases = snapshot.branches.clone();
+        if !settings.default_base_branch.is_empty()
+            && !bases.contains(&settings.default_base_branch)
+        {
+            bases.push(settings.default_base_branch.clone());
+        }
+        bases.sort();
+        bases.dedup();
+        let selected_base = bases
+            .iter()
+            .position(|branch| branch == &settings.default_base_branch)
+            .map(gpui_kit::component::IndexPath::new);
+        let mode = cx.new(|cx| {
+            SelectState::new(
+                vec!["New branch".into(), "Existing branch".into()],
+                Some(gpui_kit::component::IndexPath::new(
+                    if quick || no_available_branches { 0 } else { 1 },
+                )),
+                window,
+                cx,
+            )
+        });
+        let mode_subscription = cx
+            .subscribe(&mode, |_, _, _: &SelectEvent<Vec<SharedString>>, cx| {
+                cx.notify()
+            });
         Self {
             branch: input(if quick { "fix/" } else { "" }, window, cx),
-            base: input(settings.default_base_branch.clone(), window, cx),
-            path: input("", window, cx),
-            mode: cx.new(|cx| {
+            existing: cx.new(|cx| SelectState::new(available, None, window, cx).searchable(true)),
+            base: cx.new(|cx| {
                 SelectState::new(
-                    vec!["New branch".into(), "Existing branch".into()],
-                    Some(gpui_kit::component::IndexPath::new(0)),
+                    bases
+                        .into_iter()
+                        .map(SharedString::from)
+                        .collect::<Vec<_>>(),
+                    selected_base,
                     window,
                     cx,
                 )
+                .searchable(true)
             }),
+            path: input("", window, cx),
+            mode,
             quick,
             shared: false,
             start: quick,
             delphi: quick,
+            no_available_branches,
+            _mode_subscription: mode_subscription,
+        }
+    }
+    fn create_mode(&self, cx: &App) -> CreateMode {
+        if self.quick
+            || self
+                .mode
+                .read(cx)
+                .selected_value()
+                .is_none_or(|value| value.as_ref() == "New branch")
+        {
+            CreateMode::New
+        } else {
+            CreateMode::Existing
         }
     }
     fn request(&self, cx: &App) -> CreateRequest {
+        let mode = self.create_mode(cx);
         CreateRequest {
-            mode: if self.quick
-                || self
-                    .mode
+            mode,
+            branch: if mode == CreateMode::New {
+                value(&self.branch, cx)
+            } else {
+                self.existing
                     .read(cx)
                     .selected_value()
-                    .is_none_or(|value| value.as_ref() == "New branch")
-            {
-                CreateMode::New
-            } else {
-                CreateMode::Existing
+                    .map(ToString::to_string)
+                    .unwrap_or_default()
             },
-            branch: value(&self.branch, cx),
-            base: value(&self.base, cx),
+            base: self
+                .base
+                .read(cx)
+                .selected_value()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
             path: value(&self.path, cx),
             link_shared_directories: self.shared,
             start_immediately: self.start,
@@ -670,6 +742,7 @@ impl CreateView {
 }
 impl Render for CreateView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let new_branch = self.create_mode(cx) == CreateMode::New;
         v_flex()
             .gap_3()
             .child(
@@ -677,13 +750,15 @@ impl Render for CreateView {
                     .when(!self.quick, |form| {
                         form.child(field().label("Mode").child(Select::new(&self.mode)))
                     })
-                    .child(
+                    .when(new_branch, |form| form.child(
                         field()
                             .label("Branch")
                             .required(true)
-                            .child(Input::new(&self.branch)),
-                    )
-                    .child(field().label("Base branch").child(Input::new(&self.base)))
+                            .child(Input::new(&self.branch).id("new-branch-name")),
+                    ).child(field().label("Base branch").required(true).child(Select::new(&self.base).id("base-branch").placeholder("Select base branch"))))
+                    .when(!new_branch, |form| form.child(field().label("Existing branch").required(true)
+                        .description(if self.no_available_branches { "No available local branches. Create a new branch or release an existing worktree." } else { "Search local branches. Branches already open in a worktree are excluded." })
+                        .child(Select::new(&self.existing).id("existing-branch").placeholder("Select existing branch"))))
                     .child(
                         field()
                             .label("Worktree folder")
@@ -1326,7 +1401,7 @@ impl Render for SharedView {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppAssets, Dashboard, form_footer};
+    use super::{AppAssets, CreateView, Dashboard, form_footer};
     use gpui_kit::component::WindowExt;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
@@ -1340,6 +1415,82 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div()
         }
+    }
+
+    #[gpui_kit::test]
+    fn creation_uses_available_branch_selection_and_keeps_new_branch_input(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::app::{CreateMode, EnvironmentView, Snapshot};
+        use gpui_kit::SharedString;
+        let snapshot = Snapshot {
+            branches: vec![
+                "master".to_owned(),
+                "fix/ready".to_owned(),
+                "feature/long-name".to_owned(),
+            ],
+            environments: vec![EnvironmentView {
+                path: "C:/fixture".into(),
+                branch: "master".to_owned(),
+                primary: true,
+                processes: 0,
+                builds: 0,
+                git: None,
+                shared: (0, 0, 0),
+                latest_build: None,
+                results: Default::default(),
+                shared_paths: Vec::new(),
+            }],
+            ..Snapshot::default()
+        };
+        let (handle, form) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| CreateView::new(&snapshot, false, window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(window.find("existing-branch").visible());
+            assert!(window.try_find("new-branch-name").is_none());
+            assert!(window.try_find("base-branch").is_none());
+            let existing = form.read(cx).existing.clone();
+            existing.update(cx, |select, cx| {
+                select.set_selected_value(&SharedString::from("master"), window, cx)
+            });
+            assert!(
+                form.read(cx).request(cx).branch.is_empty(),
+                "occupied branch was offered"
+            );
+            existing.update(cx, |select, cx| {
+                select.set_selected_value(&SharedString::from("fix/ready"), window, cx)
+            });
+            let request = form.read(cx).request(cx);
+            assert!(request.mode == CreateMode::Existing);
+            assert_eq!(request.branch, "fix/ready");
+            let mode = form.read(cx).mode.clone();
+            mode.update(cx, |select, cx| {
+                select.set_selected_value(&SharedString::from("New branch"), window, cx);
+                cx.emit(gpui_kit::component::select::SelectEvent::Confirm(Some(
+                    SharedString::from("New branch"),
+                )));
+            });
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(window.find("new-branch-name").visible());
+            assert!(window.find("base-branch").visible());
+            assert!(window.try_find("existing-branch").is_none());
+            let branch = form.read(cx).branch.clone();
+            branch.update(cx, |input, cx| input.set_value("fix/new", window, cx));
+            let request = form.read(cx).request(cx);
+            assert!(request.mode == CreateMode::New);
+            assert_eq!(request.branch, "fix/new");
+            assert_eq!(request.base, "master");
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -1404,21 +1555,36 @@ mod tests {
         let (_updates, snapshots) = std::sync::mpsc::channel();
         let (handle, _) = cx.update(|cx| {
             gpui_kit::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Dashboard {
-                workspace: crate::app::WorkspaceClient { commands: sender, updates: snapshots },
-                snapshot: crate::app::Snapshot::default(), last_revision: 0,
-                confirmed_stop: None, initial_notice: true,
-            })).unwrap()
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|_| Dashboard {
+                    workspace: crate::app::WorkspaceClient {
+                        commands: sender,
+                        updates: snapshots,
+                    },
+                    snapshot: crate::app::Snapshot::default(),
+                    last_revision: 0,
+                    confirmed_stop: None,
+                    initial_notice: true,
+                })
+            })
+            .unwrap()
         });
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             cx.update_window(handle, |_, window, cx| {
                 Theme::change(mode, Some(window), cx);
                 window.draw(cx).clear(cx);
-                for id in ["quick-fix", "new-environment", "settings", "theme", "refresh"] {
+                for id in [
+                    "quick-fix",
+                    "new-environment",
+                    "settings",
+                    "theme",
+                    "refresh",
+                ] {
                     assert!(window.find(id).visible(), "missing {id} in {mode:?}");
                 }
                 assert_eq!(cx.theme().mode, mode);
-            }).unwrap();
+            })
+            .unwrap();
         }
     }
 }

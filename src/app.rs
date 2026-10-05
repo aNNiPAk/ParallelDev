@@ -48,6 +48,7 @@ pub struct SharedPathView {
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub settings: AppSettings,
+    pub branches: Vec<String>,
     pub environments: Vec<EnvironmentView>,
     pub notice: Notice,
     pub force_stop: Option<PathBuf>,
@@ -116,6 +117,7 @@ struct Workspace {
     action_state_path: PathBuf,
     settings: AppSettings,
     worktrees: Vec<GitWorktree>,
+    branches: Vec<String>,
     runtimes: HashMap<String, Vec<RuntimeProcess>>,
     action_states: ActionStateStore,
     git_statuses: HashMap<String, Result<usize, String>>,
@@ -230,6 +232,7 @@ impl Workspace {
     fn snapshot(&self, busy: bool, revision: u64) -> Snapshot {
         Snapshot {
             settings: self.settings.clone(),
+            branches: self.branches.clone(),
             environments: self
                 .worktrees
                 .iter()
@@ -364,6 +367,7 @@ impl Workspace {
             action_state_path,
             settings,
             worktrees: Vec::new(),
+            branches: Vec::new(),
             runtimes: HashMap::new(),
             action_states,
             git_statuses: HashMap::new(),
@@ -387,6 +391,7 @@ impl Workspace {
         self.clean_runtimes();
         if self.settings.repository_path.as_os_str().is_empty() {
             self.worktrees.clear();
+            self.branches.clear();
             return Ok(());
         }
         let git = self.git();
@@ -394,6 +399,7 @@ impl Workspace {
         let root = git.repository_root()?;
         let branches = git.local_branches()?;
         self.worktrees = git.worktrees()?;
+        self.branches = branches.iter().map(|branch| branch.name.clone()).collect();
         let keys = self
             .worktrees
             .iter()

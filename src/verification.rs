@@ -165,12 +165,22 @@ fn run_workspace_worker_scenario(
     if ready.environments.len() != 1 || ready.notice.is_error {
         return Err(format!("Worker startup failed: {}", ready.notice.text).into());
     }
+    if !ready.branches.iter().any(|branch| branch == "fix/scenario")
+        || !ready.branches.iter().any(|branch| branch == "master")
+    {
+        return Err("Worker did not publish existing local branches".into());
+    }
     let path = settings.worktrees_root.join("fix-gpui-service");
     worker
         .commands
         .send(WorkspaceCommand::Create(CreateRequest {
-            mode: CreateMode::New,
-            branch: "fix/gpui-service".to_owned(),
+            mode: CreateMode::Existing,
+            branch: ready
+                .branches
+                .iter()
+                .find(|branch| *branch == "fix/scenario")
+                .unwrap()
+                .clone(),
             base: "master".to_owned(),
             path: path.display().to_string(),
             link_shared_directories: true,

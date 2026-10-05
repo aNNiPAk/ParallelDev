@@ -40,6 +40,8 @@ The GPUI main window uses a compact single-repository dashboard. Environment car
 
 Use the theme button to switch between the library's light and dark themes. Icons use the bundled Lucide SVG set. There is no application-specific widget toolkit or raster icon collection.
 
+New environment offers a searchable list of existing local branches; branches already checked out in another worktree are excluded. New branch and Quick Fix retain a name input and provide a searchable base-branch selector. Refresh reloads the branch list from the configured repository.
+
 The UI sends commands to the framework-independent workspace worker in `src/app.rs`. Git, worktree operations, process launching/stopping, shared paths and run-result persistence execute outside the UI thread. The worker publishes snapshots that GPUI views render; view entities hold only presentation and form state. Run `ParallelDev.exe --settings <test-settings.json>` to use an isolated test configuration.
 
 Settings uses native folder pickers for repository/worktree/action directories and native file pickers for Git, Delphi, VS Code, and Terminal executables. VS Code is started with a worktree-specific `--user-data-dir`; Explorer intentionally opens the physical worktree path.
