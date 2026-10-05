@@ -15,7 +15,7 @@ use gpui_kit::component::{
     input::{Input, InputState},
     menu::{DropdownMenu, PopupMenuItem},
     notification::Notification,
-    select::{Select, SelectEvent, SelectState},
+    select::{SearchableVec, Select, SelectEvent, SelectState},
     tab::{Tab, TabBar},
     tag::Tag,
     v_flex,
@@ -623,8 +623,8 @@ fn value(input: &Entity<InputState>, cx: &App) -> String {
 
 struct CreateView {
     branch: Entity<InputState>,
-    existing: Entity<SelectState<Vec<SharedString>>>,
-    base: Entity<SelectState<Vec<SharedString>>>,
+    existing: Entity<SelectState<SearchableVec<SharedString>>>,
+    base: Entity<SelectState<SearchableVec<SharedString>>>,
     path: Entity<InputState>,
     mode: Entity<SelectState<Vec<SharedString>>>,
     quick: bool,
@@ -678,13 +678,17 @@ impl CreateView {
             });
         Self {
             branch: input(if quick { "fix/" } else { "" }, window, cx),
-            existing: cx.new(|cx| SelectState::new(available, None, window, cx).searchable(true)),
+            existing: cx.new(|cx| {
+                SelectState::new(SearchableVec::new(available), None, window, cx).searchable(true)
+            }),
             base: cx.new(|cx| {
                 SelectState::new(
-                    bases
-                        .into_iter()
-                        .map(SharedString::from)
-                        .collect::<Vec<_>>(),
+                    SearchableVec::new(
+                        bases
+                            .into_iter()
+                            .map(SharedString::from)
+                            .collect::<Vec<_>>(),
+                    ),
                     selected_base,
                     window,
                     cx,
@@ -875,7 +879,7 @@ struct SettingsView {
     actions: Vec<CommandAction>,
     directories: Vec<String>,
     files: Vec<String>,
-    npm: Entity<SelectState<Vec<SharedString>>>,
+    npm: Entity<SelectState<SearchableVec<SharedString>>>,
 }
 impl SettingsView {
     fn new(settings: AppSettings, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -901,7 +905,9 @@ impl SettingsView {
             actions: settings.actions.clone(),
             directories: settings.shared_directories.clone(),
             files: settings.shared_files.clone(),
-            npm: cx.new(|cx| SelectState::new(scripts, None, window, cx).searchable(true)),
+            npm: cx.new(|cx| {
+                SelectState::new(SearchableVec::new(scripts), None, window, cx).searchable(true)
+            }),
             original: settings,
             tab: 0,
         }
@@ -1152,10 +1158,12 @@ impl Render for SettingsView {
                                         Ok(scripts) => {
                                             view.npm = cx.new(|cx| {
                                                 SelectState::new(
-                                                    scripts
-                                                        .into_iter()
-                                                        .map(SharedString::from)
-                                                        .collect::<Vec<_>>(),
+                                                    SearchableVec::new(
+                                                        scripts
+                                                            .into_iter()
+                                                            .map(SharedString::from)
+                                                            .collect::<Vec<_>>(),
+                                                    ),
                                                     None,
                                                     window,
                                                     cx,
@@ -1515,6 +1523,64 @@ mod tests {
             .unwrap();
         drop(state);
         task.await;
+    }
+
+    #[gpui_kit::test]
+    fn branch_search_filters_typed_queries_and_restores_after_clear(cx: &mut TestAppContext) {
+        use crate::app::Snapshot;
+        let snapshot = Snapshot {
+            branches: vec![
+                "feature/long-name".into(),
+                "fix/ready".into(),
+                "master".into(),
+            ],
+            ..Snapshot::default()
+        };
+        let (handle, form) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| CreateView::new(&snapshot, false, window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.click("existing-branch", cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.simulate_input(handle, "READY");
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(150));
+        cx.run_until_parked();
+        cx.simulate_keystrokes(handle, "enter");
+        cx.update(|cx| assert_eq!(form.read(cx).request(cx).branch, "fix/ready"));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.click("existing-branch", cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.simulate_input(handle, "not-a-branch");
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(150));
+        cx.run_until_parked();
+        cx.simulate_keystrokes(handle, "enter");
+        cx.update(|cx| {
+            assert_eq!(
+                form.read(cx).request(cx).branch,
+                "fix/ready",
+                "an empty search must not change the selected branch"
+            )
+        });
+        cx.simulate_keystrokes(handle, "ctrl-a backspace");
+        cx.simulate_input(handle, "LONG");
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(150));
+        cx.run_until_parked();
+        cx.simulate_keystrokes(handle, "enter");
+        cx.update(|cx| assert_eq!(form.read(cx).request(cx).branch, "feature/long-name"));
     }
 
     #[gpui_kit::test]
