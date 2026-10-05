@@ -274,7 +274,7 @@ impl Dashboard {
                     .label(action.name.clone())
                     .small()
                     .tooltip(status)
-                    .disabled(self.snapshot.busy)
+                    .disabled(self.snapshot.busy || !environment.submodules.is_ready())
                     .on_click(move |_, _, _| {
                         let _ = sender.send(WorkspaceCommand::Run(path.clone(), id.clone()));
                     }),
@@ -283,6 +283,7 @@ impl Dashboard {
         let sender = self.workspace.commands.clone();
         let path = environment.path.clone();
         let configured = self.snapshot.settings.actions.clone();
+        let submodules_ready = environment.submodules.is_ready();
         let results = environment.results.clone();
         let running = environment.processes > 0;
         let primary = environment.primary;
@@ -291,6 +292,10 @@ impl Dashboard {
         let more = Button::new(SharedString::from(format!("{}-more", path.display())))
             .icon(IconName::Ellipsis).accessibility_label("More environment actions").small().ghost().tooltip("Actions, logs and environment tools")
             .dropdown_menu(move |mut menu, _, _| {
+                let init_path = path.clone();
+                let init_sender = sender.clone();
+                menu = menu.item(PopupMenuItem::new("Initialize / update submodules")
+                    .disabled(running).on_click(move |_, _, _| { let _ = init_sender.send(WorkspaceCommand::InitializeSubmodules(init_path.clone())); }));
                 let root_path = path.clone();
                 let root_sender = sender.clone();
                 menu = menu.item(PopupMenuItem::new("VS Code · repository root").icon(IconName::Code)
@@ -301,7 +306,7 @@ impl Dashboard {
                     let id = action.id.clone();
                     let status = results.get(&id).map(app::action_result_text).unwrap_or_else(|| "Never run".to_owned());
                     menu = menu.item(PopupMenuItem::new(format!("{} · {status}", action.name))
-                        .on_click(move |_, _, _| { let _ = sender.send(WorkspaceCommand::Run(path.clone(), id.clone())); }));
+                        .disabled(!submodules_ready).on_click(move |_, _, _| { let _ = sender.send(WorkspaceCommand::Run(path.clone(), id.clone())); }));
                     if let Some(result) = results.get(&action.id) {
                         let log = result.log_path.clone();
                         menu = menu.item(PopupMenuItem::new(format!("Open {} log", action.name))
@@ -347,6 +352,7 @@ impl Dashboard {
             .text_sm()
             .text_color(cx.theme().muted_foreground)
             .child(git)
+            .child(environment.submodules.description())
             .child(format!(
                 "Shared {linked}/{total}{}",
                 if issues > 0 {
@@ -397,6 +403,8 @@ impl Dashboard {
                                 Tag::success()
                                     .small()
                                     .child(format!("Running · {}", environment.processes))
+                            } else if !environment.submodules.is_ready() {
+                                Tag::warning().small().child("Not ready")
                             } else {
                                 Tag::secondary().small().child("Stopped")
                             }),
@@ -636,6 +644,7 @@ struct CreateView {
     shared: bool,
     start: bool,
     delphi: bool,
+    initialize_submodules: bool,
     no_available_branches: bool,
     _mode_subscription: Subscription,
 }
@@ -706,6 +715,7 @@ impl CreateView {
             shared: false,
             start: quick,
             delphi: quick,
+            initialize_submodules: settings.initialize_submodules,
             no_available_branches,
             _mode_subscription: mode_subscription,
         }
@@ -746,6 +756,7 @@ impl CreateView {
             link_shared_directories: self.shared,
             start_immediately: self.start,
             open_delphi: self.delphi,
+            initialize_submodules: self.initialize_submodules,
         }
     }
 }
@@ -774,6 +785,12 @@ impl Render for CreateView {
                             .description("Leave blank to generate from the branch name")
                             .child(path_input(&self.path, true, "create-path")),
                     ),
+            )
+            .child(
+                Checkbox::new("initialize-submodules")
+                    .label("Initialize submodules (if this branch has .gitmodules)")
+                    .checked(self.initialize_submodules)
+                    .on_click(cx.listener(|view, checked, _, cx| { view.initialize_submodules = *checked; cx.notify(); })),
             )
             .child(
                 Checkbox::new("link-shared")
@@ -925,6 +942,7 @@ fn finish_path_pick(
 struct SettingsView {
     original: AppSettings,
     tab: usize,
+    initialize_submodules: bool,
     repository: Entity<InputState>,
     worktrees: Entity<InputState>,
     drive: Entity<InputState>,
@@ -953,6 +971,7 @@ impl SettingsView {
             .map(SharedString::from)
             .collect::<Vec<_>>();
         Self {
+            initialize_submodules: settings.initialize_submodules,
             repository: input(settings.repository_path.display().to_string(), window, cx),
             worktrees: input(settings.worktrees_root.display().to_string(), window, cx),
             drive: input(settings.virtual_drive_letter.to_string(), window, cx),
@@ -976,6 +995,7 @@ impl SettingsView {
     }
     fn settings(&self, cx: &App) -> AnyResult<AppSettings> {
         let mut settings = self.original.clone();
+        settings.initialize_submodules = self.initialize_submodules;
         settings.repository_path = PathBuf::from(value(&self.repository, cx).trim());
         settings.worktrees_root = PathBuf::from(value(&self.worktrees, cx).trim());
         settings.virtual_drive_letter = value(&self.drive, cx)
@@ -1122,6 +1142,15 @@ impl Render for SettingsView {
         let mut content = v_flex().gap_3();
         match self.tab {
             0 => {
+                content = content.child(
+                    Checkbox::new("default-initialize-submodules")
+                        .label("Initialize submodules when creating an environment")
+                        .checked(self.initialize_submodules)
+                        .on_click(cx.listener(|view, checked, _, cx| {
+                            view.initialize_submodules = *checked;
+                            cx.notify();
+                        })),
+                );
                 content = content.child(
                     v_form()
                         .child(field().label("Repository").child(path_input(
@@ -1631,6 +1660,7 @@ mod tests {
                 latest_build: None,
                 results: Default::default(),
                 shared_paths: Vec::new(),
+                submodules: Default::default(),
             }],
             ..Snapshot::default()
         };
@@ -1773,6 +1803,7 @@ mod tests {
                 latest_build: None,
                 results: Default::default(),
                 shared_paths: Vec::new(),
+                submodules: Default::default(),
             }],
             ..Snapshot::default()
         };

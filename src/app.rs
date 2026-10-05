@@ -6,7 +6,7 @@ use crate::environment::{
     relink_shared_file_hardlink, remove_shared_directory_junctions, remove_shared_file_hardlinks,
     shared_file_contents_match, validate_shared_directories, validate_shared_files,
 };
-use crate::git::{GitRunner, WorktreeService, default_worktree_path};
+use crate::git::{GitRunner, SubmoduleState, WorktreeService, default_worktree_path};
 use crate::logging;
 use crate::model::{
     AppSettings, ApplicationProfile, CommandAction, CommandActionKind, DevelopmentEnvironment,
@@ -35,6 +35,7 @@ pub struct EnvironmentView {
     pub latest_build: Option<ActionRunResult>,
     pub results: HashMap<String, ActionRunResult>,
     pub shared_paths: Vec<SharedPathView>,
+    pub submodules: SubmoduleState,
 }
 
 #[derive(Clone)]
@@ -68,6 +69,7 @@ pub enum WorkspaceCommand {
     Remove(PathBuf),
     LinkDirectory(PathBuf, String),
     LinkFile(PathBuf, String, bool),
+    InitializeSubmodules(PathBuf),
 }
 
 pub struct WorkspaceClient {
@@ -81,6 +83,7 @@ impl WorkspaceClient {
         let (updates, snapshots) = mpsc::channel();
         std::thread::spawn(move || {
             let mut workspace = Workspace::new(settings_path);
+            workspace.preparation_updates = Some(updates.clone());
             let mut revision = 0;
             if updates.send(workspace.snapshot(false, revision)).is_err() {
                 return;
@@ -121,8 +124,11 @@ struct Workspace {
     runtimes: HashMap<String, Vec<RuntimeProcess>>,
     action_states: ActionStateStore,
     git_statuses: HashMap<String, Result<usize, String>>,
-    git_status_tx: Sender<(String, Result<usize, String>)>,
-    git_status_rx: Receiver<(String, Result<usize, String>)>,
+    git_status_tx: Sender<(String, Result<usize, String>, SubmoduleState, u64)>,
+    git_status_rx: Receiver<(String, Result<usize, String>, SubmoduleState, u64)>,
+    submodules: HashMap<String, SubmoduleState>,
+    submodule_generation: u64,
+    preparation_updates: Option<Sender<Snapshot>>,
     git_scan_in_flight: bool,
     git_scan_requested: bool,
     last_git_scan: Instant,
@@ -162,6 +168,7 @@ pub struct CreateRequest {
     pub link_shared_directories: bool,
     pub start_immediately: bool,
     pub open_delphi: bool,
+    pub initialize_submodules: bool,
 }
 
 impl Workspace {
@@ -191,6 +198,11 @@ impl Workspace {
             WorkspaceCommand::Remove(path) => self.remove(self.index(&path)?),
             WorkspaceCommand::LinkDirectory(path, relative) => {
                 self.index(&path)?;
+                self.git().protect_submodules(
+                    &self.settings.repository_path,
+                    &path,
+                    std::slice::from_ref(&relative),
+                )?;
                 create_shared_directory_junctions(
                     &self.settings.repository_path,
                     &path,
@@ -201,6 +213,11 @@ impl Workspace {
             }
             WorkspaceCommand::LinkFile(path, relative, replace) => {
                 self.index(&path)?;
+                self.git().protect_submodules(
+                    &self.settings.repository_path,
+                    &path,
+                    std::slice::from_ref(&relative),
+                )?;
                 if replace {
                     let source = self.settings.repository_path.join(&relative);
                     let destination = path.join(&relative);
@@ -226,6 +243,19 @@ impl Workspace {
                 self.info("Shared file linked");
                 Ok(())
             }
+            WorkspaceCommand::InitializeSubmodules(path) => {
+                self.index(&path)?;
+                if self
+                    .runtimes
+                    .get(&key(&path))
+                    .is_some_and(|processes| !processes.is_empty())
+                {
+                    return Err("Stop the environment before updating submodules".into());
+                }
+                self.prepare_submodules(&path)?;
+                self.info("Submodules initialized; environment is Ready");
+                Ok(())
+            }
         }
     }
 
@@ -241,6 +271,15 @@ impl Workspace {
                     let worktree_key = key(&worktree.path);
                     EnvironmentView {
                         path: worktree.path.clone(),
+                        submodules: self.submodules.get(&worktree_key).cloned().unwrap_or_else(
+                            || {
+                                if worktree.path.join(".gitmodules").is_file() {
+                                    SubmoduleState::Checking
+                                } else {
+                                    SubmoduleState::Absent
+                                }
+                            },
+                        ),
                         branch: worktree.branch_name().unwrap_or("Detached HEAD").to_owned(),
                         primary: index == 0,
                         processes: self.process_count(worktree),
@@ -373,6 +412,9 @@ impl Workspace {
             git_statuses: HashMap::new(),
             git_status_tx,
             git_status_rx,
+            submodules: HashMap::new(),
+            submodule_generation: 0,
+            preparation_updates: None,
             git_scan_in_flight: false,
             git_scan_requested: false,
             last_git_scan: Instant::now() - Duration::from_secs(10),
@@ -399,6 +441,11 @@ impl Workspace {
         let root = git.repository_root()?;
         let branches = git.local_branches()?;
         self.worktrees = git.worktrees()?;
+        self.submodules.retain(|path, _| {
+            self.worktrees
+                .iter()
+                .any(|worktree| key(&worktree.path) == *path)
+        });
         self.branches = branches.iter().map(|branch| branch.name.clone()).collect();
         let keys = self
             .worktrees
@@ -434,17 +481,29 @@ impl Workspace {
             .map(|worktree| worktree.path.clone())
             .collect::<Vec<_>>();
         let sender = self.git_status_tx.clone();
+        let generation = self.submodule_generation;
         self.git_scan_in_flight = true;
         self.last_git_scan = Instant::now();
         std::thread::spawn(move || {
             let git = GitRunner::new(&settings.git_executable, &settings.repository_path);
             for path in worktrees {
                 let result = git.change_count(&path).map_err(|error| error.to_string());
-                if sender.send((key(&path), result)).is_err() {
+                let submodules = git.submodule_state(&path).unwrap_or_else(|error| {
+                    logging::write(
+                        "Error",
+                        "Submodules",
+                        format!("{}: {error}", path.display()),
+                    );
+                    SubmoduleState::Error(error.to_string())
+                });
+                if sender
+                    .send((key(&path), result, submodules, generation))
+                    .is_err()
+                {
                     break;
                 }
             }
-            let _ = sender.send((String::new(), Ok(0)));
+            let _ = sender.send((String::new(), Ok(0), SubmoduleState::Absent, generation));
         });
     }
 
@@ -481,6 +540,30 @@ impl Workspace {
             CreateMode::New => service.create_new(branch, form.base.trim(), &path)?,
             CreateMode::Existing => service.create_existing(branch, &path)?,
         };
+        self.refresh()?;
+        if form.link_shared_directories {
+            let shared = self
+                .settings
+                .shared_directories
+                .iter()
+                .chain(&self.settings.shared_files)
+                .cloned()
+                .collect::<Vec<_>>();
+            if let Err(error) =
+                self.git()
+                    .protect_submodules(&self.settings.repository_path, &path, &shared)
+            {
+                self.submodules
+                    .insert(key(&path), SubmoduleState::Error(error.to_string()));
+                return Err(error.into());
+            }
+        }
+        if form.initialize_submodules {
+            self.prepare_submodules(&path)?;
+        } else {
+            let state = self.git().submodule_state(&path)?;
+            self.submodules.insert(key(&path), state);
+        }
         let link_error = if form.link_shared_directories {
             let linked_directories = create_shared_directory_junctions(
                 &self.settings.repository_path,
@@ -513,7 +596,12 @@ impl Workspace {
             .worktrees
             .iter()
             .position(|worktree| same_path(&worktree.path, &path));
-        if form.start_immediately {
+        if form.start_immediately
+            && self
+                .submodules
+                .get(&key(&path))
+                .is_some_and(SubmoduleState::is_ready)
+        {
             let profile = if form.open_delphi
                 && self
                     .settings
@@ -537,7 +625,18 @@ impl Workspace {
                 "Environment {branch} created with shared dependencies"
             ));
         } else {
-            self.info(format!("Environment {branch} created"));
+            self.info(format!(
+                "Environment {branch} created{}",
+                if self
+                    .submodules
+                    .get(&key(&path))
+                    .is_some_and(SubmoduleState::is_ready)
+                {
+                    " · Ready"
+                } else {
+                    " · submodules require initialization"
+                }
+            ));
         }
         Ok(())
     }
@@ -549,6 +648,53 @@ impl Workspace {
         self.refresh()?;
         self.info("Settings saved");
         Ok(())
+    }
+
+    fn prepare_submodules(&mut self, path: &Path) -> AnyResult<()> {
+        if !path.join(".gitmodules").is_file() {
+            self.submodules.insert(key(path), SubmoduleState::Absent);
+            return Ok(());
+        }
+        self.submodule_generation += 1;
+        self.submodules
+            .insert(key(path), SubmoduleState::Initializing);
+        logging::write(
+            "Information",
+            "Submodules",
+            format!("Preparing {}: initializing submodules", path.display()),
+        );
+        self.info(format!(
+            "Preparing {}: initializing submodules",
+            path.display()
+        ));
+        if let Some(updates) = &self.preparation_updates {
+            let _ = updates.send(self.snapshot(true, 0));
+        }
+        let started = Instant::now();
+        match self.git().initialize_submodules(path) {
+            Ok(state) => {
+                self.submodules.insert(key(path), state);
+                logging::write(
+                    "Information",
+                    "Submodules",
+                    format!(
+                        "Preparation completed for {} in {:?}",
+                        path.display(),
+                        started.elapsed()
+                    ),
+                );
+                Ok(())
+            }
+            Err(error) => {
+                let message = format!(
+                    "Environment {} exists but submodule initialization failed: {error}",
+                    path.display()
+                );
+                self.submodules
+                    .insert(key(path), SubmoduleState::Error(message.clone()));
+                Err(message.into())
+            }
+        }
     }
 
     fn environment(&self, index: usize) -> AnyResult<DevelopmentEnvironment> {
@@ -604,6 +750,10 @@ impl Workspace {
     }
 
     fn launch_action(&mut self, index: usize, action_id: &str) -> AnyResult<()> {
+        let path = &self.worktrees[index].path;
+        if !self.git().submodule_state(path)?.is_ready() {
+            return Err("Initialize/update submodules before building this environment".into());
+        }
         let action = self
             .settings
             .actions
@@ -765,14 +915,20 @@ impl Workspace {
     }
 
     fn clean_runtimes(&mut self) {
-        while let Ok((path, result)) = self.git_status_rx.try_recv() {
+        while let Ok((path, result, submodules, generation)) = self.git_status_rx.try_recv() {
             if path.is_empty() {
                 self.git_scan_in_flight = false;
                 if self.git_scan_requested {
                     self.schedule_git_scan();
                 }
             } else {
-                self.git_statuses.insert(path, result);
+                self.git_statuses.insert(path.clone(), result);
+                if generation == self.submodule_generation
+                    && !(matches!(self.submodules.get(&path), Some(SubmoduleState::Error(_)))
+                        && !submodules.is_ready())
+                {
+                    self.submodules.insert(path, submodules);
+                }
             }
         }
         if self.last_git_scan.elapsed() >= Duration::from_secs(10) {

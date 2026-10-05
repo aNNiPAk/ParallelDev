@@ -199,6 +199,7 @@ mod tests {
             serde_json::from_str(r#"{"RepositoryPath":"D:\\Project"}"#).unwrap();
         assert_eq!(settings.vs_code_client_directory, "Client");
         assert_eq!(settings.vs_code_server_directory, "Server");
+        assert!(settings.initialize_submodules);
         settings.vs_code_client_directory = "./Frontend App".into();
         settings.vs_code_server_directory = "Backend".into();
         validate(&settings).unwrap();
@@ -226,6 +227,7 @@ mod tests {
             repository_path: PathBuf::from(r"D:\Work\Product"),
             worktrees_root: PathBuf::from(r"D:\Work\Product.worktrees"),
             default_base_branch: "main".to_owned(),
+            initialize_submodules: false,
             ..AppSettings::default()
         };
         save(&path, &expected).unwrap();

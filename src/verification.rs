@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type AnyResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+mod submodule;
 
 /// Full workflow using real Git and the same services/process host as the UI.
 pub fn run_worktree_scenario(executable: &Path) -> AnyResult<()> {
@@ -26,6 +27,7 @@ pub fn run_worktree_scenario(executable: &Path) -> AnyResult<()> {
         return Err(format!("Required git version 2.24.0.windows.1, found {version}").into());
     }
     println!("Testing {version}; fixture: {}", root.display());
+    submodule::run(executable, &root.join("Submodule fixture"))?;
     git.run(None, ["init"])?;
     git.run(None, ["config", "user.name", "ParallelDev scenario"])?;
     git.run(None, ["config", "user.email", "scenario@example.invalid"])?;
@@ -186,6 +188,7 @@ fn run_workspace_worker_scenario(
             link_shared_directories: true,
             start_immediately: false,
             open_delphi: false,
+            initialize_submodules: true,
         }))?;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {

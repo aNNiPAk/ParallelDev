@@ -87,6 +87,7 @@ pub struct AppSettings {
     pub applications: Vec<ApplicationProfile>,
     pub vs_code_client_directory: String,
     pub vs_code_server_directory: String,
+    pub initialize_submodules: bool,
     pub build: BuildProfile,
     pub actions: Vec<CommandAction>,
 }
@@ -104,6 +105,7 @@ impl Default for AppSettings {
             applications: Vec::new(),
             vs_code_client_directory: "Client".into(),
             vs_code_server_directory: "Server".into(),
+            initialize_submodules: true,
             build: BuildProfile::default(),
             actions: vec![CommandAction::default()],
         }
