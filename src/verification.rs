@@ -115,10 +115,116 @@ pub fn run_worktree_scenario(executable: &Path) -> AnyResult<()> {
     service.create_existing("fix/scenario", &worktree)?;
     service.remove(&worktree)?;
     run_npm_action_probe(&launcher, &root)?;
+    let settings = crate::model::AppSettings {
+        repository_path: repository.clone(),
+        worktrees_root: root.join("worktrees"),
+        git_executable: executable.canonicalize()?,
+        shared_directories: vec!["node_modules".to_owned(), "Libraries".to_owned()],
+        actions: vec![
+            CommandAction {
+                id: "backend".to_owned(),
+                name: "Backend Build".to_owned(),
+                command: r"R:\Backend\build.cmd".to_owned(),
+                ..CommandAction::default()
+            },
+            CommandAction {
+                id: "frontend".to_owned(),
+                name: "Frontend Build".to_owned(),
+                npm_script: Some("build".to_owned()),
+                ..CommandAction::default()
+            },
+            CommandAction {
+                id: "failure".to_owned(),
+                name: "Fail script".to_owned(),
+                kind: crate::model::CommandActionKind::Script,
+                pinned: false,
+                npm_script: Some("fail".to_owned()),
+                ..CommandAction::default()
+            },
+        ],
+        ..crate::model::AppSettings::default()
+    };
+    let settings_path = root.join("settings.json");
+    crate::settings::save(&settings_path, &settings)?;
+    run_workspace_worker_scenario(&settings_path, &settings)?;
+    println!("GUI fixture: --settings \"{}\"", settings_path.display());
     println!(
         "PASS: dirty primary preserved; Unicode/spaced worktrees; shared dependencies; concurrent R:\\; Terminal exit/log; dirty removal refused; branch retained."
     );
     // Keep fixture and logs for inspection, including on failure.
+    Ok(())
+}
+
+fn run_workspace_worker_scenario(
+    settings_path: &Path,
+    settings: &crate::model::AppSettings,
+) -> AnyResult<()> {
+    use crate::app::{CreateMode, CreateRequest, WorkspaceClient, WorkspaceCommand};
+    let worker = WorkspaceClient::start(Some(settings_path.to_path_buf()));
+    let ready = worker.updates.recv_timeout(Duration::from_secs(20))?;
+    if ready.environments.len() != 1 || ready.notice.is_error {
+        return Err(format!("Worker startup failed: {}", ready.notice.text).into());
+    }
+    let path = settings.worktrees_root.join("fix-gpui-service");
+    worker
+        .commands
+        .send(WorkspaceCommand::Create(CreateRequest {
+            mode: CreateMode::New,
+            branch: "fix/gpui-service".to_owned(),
+            base: "master".to_owned(),
+            path: path.display().to_string(),
+            link_shared_directories: true,
+            start_immediately: false,
+            open_delphi: false,
+        }))?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let state = worker.updates.recv_timeout(Duration::from_secs(10))?;
+        if state.revision > 0 && !state.busy {
+            if state.notice.is_error {
+                return Err(state.notice.text.into());
+            }
+            if state.environments.len() == 2 {
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err("Worker creation timed out".into());
+        }
+    }
+    for worktree in [&settings.repository_path, &path] {
+        for action in ["backend", "frontend"] {
+            worker
+                .commands
+                .send(WorkspaceCommand::Run(worktree.clone(), action.to_owned()))?;
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let state = worker.updates.recv_timeout(Duration::from_secs(10))?;
+        let complete = state.environments.iter().all(|environment| {
+            ["backend", "frontend"].iter().all(|id| {
+                environment.results.get(*id).is_some_and(|result| {
+                    result.status == crate::action_state::ActionRunStatus::Succeeded
+                        && result.exit_code == Some(0)
+                        && result.duration_ms.is_some()
+                        && result.log_path.is_file()
+                })
+            })
+        });
+        if complete {
+            break;
+        }
+        if state.notice.is_error {
+            return Err(state.notice.text.into());
+        }
+        if Instant::now() >= deadline {
+            return Err("Worker action tracking timed out".into());
+        }
+    }
+    println!(
+        "PASS: GPUI workspace worker created environment, ran four builds, persisted isolated results/durations/logs."
+    );
     Ok(())
 }
 
@@ -179,7 +285,7 @@ fn run_stack_fixture(
                 npm_script,
                 ..CommandAction::default()
             };
-            let profile = crate::ui::action_profile(&action, 'R', path)?;
+            let profile = crate::app::action_profile(&action, 'R', path)?;
             let log = root.join(format!("{label}-{name}.log"));
             let process = launcher.launch(&environment, &profile, Some(log.clone()))?;
             processes.push((process, log, path.to_path_buf(), marker, name));
@@ -270,7 +376,7 @@ fn run_npm_action_probe(launcher: &ProcessLauncher, root: &Path) -> AnyResult<()
         npm_script: Some("verify".to_owned()),
         ..CommandAction::default()
     };
-    let profile = crate::ui::action_profile(&action, 'R', &worktree)?;
+    let profile = crate::app::action_profile(&action, 'R', &worktree)?;
     let log_path = root.join("npm-action.log");
     let environment = DevelopmentEnvironment {
         branch_name: "npm-self-test".to_owned(),

@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.98"
 
 [dependencies]
-eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow"] }
+gpui-kit = "=0.7.1"
 junction = { version = "2.0.0", default-features = false }
 rfd = { version = "0.17.2", default-features = false, features = ["common-controls-v6"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -30,3 +30,6 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+[dev-dependencies]
+gpui-kit = { version = "=0.7.1", features = ["test-support"] }

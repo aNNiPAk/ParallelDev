@@ -1,0 +1,1153 @@
+use crate::action_state::{ActionRunResult, ActionRunStatus, ActionStateStore};
+use crate::actions;
+use crate::environment::{
+    ControlledProcess, ProcessLauncher, create_shared_directory_junctions,
+    create_shared_file_hardlinks, has_shared_directory_junctions, has_shared_file_hardlinks,
+    relink_shared_file_hardlink, remove_shared_directory_junctions, remove_shared_file_hardlinks,
+    shared_file_contents_match, validate_shared_directories, validate_shared_files,
+};
+use crate::git::{GitRunner, WorktreeService, default_worktree_path};
+use crate::logging;
+use crate::model::{
+    AppSettings, ApplicationProfile, CommandAction, CommandActionKind, DevelopmentEnvironment,
+    EnvironmentStatus, GitWorktree,
+};
+use crate::settings;
+use crate::win::{quote_argument, wide};
+use std::collections::HashMap;
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+pub type AnyResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+#[derive(Clone)]
+pub struct EnvironmentView {
+    pub path: PathBuf,
+    pub branch: String,
+    pub primary: bool,
+    pub processes: usize,
+    pub builds: usize,
+    pub git: Option<Result<usize, String>>,
+    pub shared: (usize, usize, usize),
+    pub latest_build: Option<ActionRunResult>,
+    pub results: HashMap<String, ActionRunResult>,
+    pub shared_paths: Vec<SharedPathView>,
+}
+
+#[derive(Clone)]
+pub struct SharedPathView {
+    pub file: bool,
+    pub relative: String,
+    pub status: String,
+    pub linked: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    pub settings: AppSettings,
+    pub environments: Vec<EnvironmentView>,
+    pub notice: Notice,
+    pub force_stop: Option<PathBuf>,
+    pub busy: bool,
+    pub revision: u64,
+}
+
+pub enum WorkspaceCommand {
+    Refresh,
+    Save(Box<AppSettings>),
+    Create(CreateRequest),
+    Launch(PathBuf, String),
+    Run(PathBuf, String),
+    Stop(PathBuf),
+    ForceStop(PathBuf),
+    DismissStop,
+    Remove(PathBuf),
+    LinkDirectory(PathBuf, String),
+    LinkFile(PathBuf, String, bool),
+}
+
+pub struct WorkspaceClient {
+    pub commands: Sender<WorkspaceCommand>,
+    pub updates: Receiver<Snapshot>,
+}
+
+impl WorkspaceClient {
+    pub fn start(settings_path: Option<PathBuf>) -> Self {
+        let (commands, requests) = mpsc::channel();
+        let (updates, snapshots) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut workspace = Workspace::new(settings_path);
+            let mut revision = 0;
+            if updates.send(workspace.snapshot(false, revision)).is_err() {
+                return;
+            }
+            loop {
+                match requests.recv_timeout(Duration::from_millis(500)) {
+                    Ok(command) => {
+                        let _ = updates.send(workspace.snapshot(true, revision));
+                        workspace.force_stop = None;
+                        match workspace.execute(command) {
+                            Ok(()) => {}
+                            Err(error) => workspace.error(error),
+                        }
+                        revision += 1;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                workspace.clean_runtimes();
+                if updates.send(workspace.snapshot(false, revision)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            commands,
+            updates: snapshots,
+        }
+    }
+}
+
+struct Workspace {
+    settings_path: PathBuf,
+    action_state_path: PathBuf,
+    settings: AppSettings,
+    worktrees: Vec<GitWorktree>,
+    runtimes: HashMap<String, Vec<RuntimeProcess>>,
+    action_states: ActionStateStore,
+    git_statuses: HashMap<String, Result<usize, String>>,
+    git_status_tx: Sender<(String, Result<usize, String>)>,
+    git_status_rx: Receiver<(String, Result<usize, String>)>,
+    git_scan_in_flight: bool,
+    git_scan_requested: bool,
+    last_git_scan: Instant,
+    notice: Notice,
+    force_stop: Option<usize>,
+}
+struct RuntimeProcess {
+    process: ControlledProcess,
+    action_run: Option<ActiveActionRun>,
+}
+
+struct ActiveActionRun {
+    action_id: String,
+    action: CommandAction,
+    run_id: u64,
+    started: Instant,
+}
+
+#[derive(Clone, Default)]
+pub struct Notice {
+    pub text: String,
+    pub is_error: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CreateMode {
+    New,
+    Existing,
+}
+
+#[derive(Clone)]
+pub struct CreateRequest {
+    pub mode: CreateMode,
+    pub branch: String,
+    pub base: String,
+    pub path: String,
+    pub link_shared_directories: bool,
+    pub start_immediately: bool,
+    pub open_delphi: bool,
+}
+
+impl Workspace {
+    fn index(&self, path: &Path) -> AnyResult<usize> {
+        self.worktrees
+            .iter()
+            .position(|worktree| same_path(&worktree.path, path))
+            .ok_or_else(|| "Environment no longer exists".into())
+    }
+
+    fn execute(&mut self, command: WorkspaceCommand) -> AnyResult<()> {
+        match command {
+            WorkspaceCommand::Refresh => self.refresh(),
+            WorkspaceCommand::Save(settings) => self.save_settings(*settings),
+            WorkspaceCommand::Create(request) => self.create_environment(request),
+            WorkspaceCommand::Launch(path, name) => {
+                self.launch_named(self.index(&path)?, &name, None)
+            }
+            WorkspaceCommand::Run(path, id) => self.launch_action(self.index(&path)?, &id),
+            WorkspaceCommand::Stop(path) => self.request_stop(self.index(&path)?),
+            WorkspaceCommand::ForceStop(path) => self.force_stop(self.index(&path)?),
+            WorkspaceCommand::DismissStop => {
+                self.force_stop = None;
+                self.info("Stop canceled");
+                Ok(())
+            }
+            WorkspaceCommand::Remove(path) => self.remove(self.index(&path)?),
+            WorkspaceCommand::LinkDirectory(path, relative) => {
+                self.index(&path)?;
+                create_shared_directory_junctions(
+                    &self.settings.repository_path,
+                    &path,
+                    &[relative],
+                )?;
+                self.info("Shared directory linked");
+                Ok(())
+            }
+            WorkspaceCommand::LinkFile(path, relative, replace) => {
+                self.index(&path)?;
+                if replace {
+                    let source = self.settings.repository_path.join(&relative);
+                    let destination = path.join(&relative);
+                    if destination.is_file() && !shared_file_contents_match(&source, &destination)?
+                    {
+                        logging::write(
+                            "Warning",
+                            "SharedPaths",
+                            format!(
+                                "Replacing divergent worktree file after confirmation: {}",
+                                destination.display()
+                            ),
+                        );
+                    }
+                    relink_shared_file_hardlink(&self.settings.repository_path, &path, &relative)?;
+                } else {
+                    create_shared_file_hardlinks(
+                        &self.settings.repository_path,
+                        &path,
+                        &[relative],
+                    )?;
+                }
+                self.info("Shared file linked");
+                Ok(())
+            }
+        }
+    }
+
+    fn snapshot(&self, busy: bool, revision: u64) -> Snapshot {
+        Snapshot {
+            settings: self.settings.clone(),
+            environments: self
+                .worktrees
+                .iter()
+                .enumerate()
+                .map(|(index, worktree)| {
+                    let worktree_key = key(&worktree.path);
+                    EnvironmentView {
+                        path: worktree.path.clone(),
+                        branch: worktree.branch_name().unwrap_or("Detached HEAD").to_owned(),
+                        primary: index == 0,
+                        processes: self.process_count(worktree),
+                        builds: self.runtimes.get(&worktree_key).map_or(0, |runtimes| {
+                            runtimes
+                                .iter()
+                                .filter(|runtime| {
+                                    runtime.action_run.as_ref().is_some_and(|run| {
+                                        run.action.kind == CommandActionKind::Build
+                                    })
+                                })
+                                .count()
+                        }),
+                        git: self.git_statuses.get(&worktree_key).cloned(),
+                        shared: shared_path_counts(
+                            &self.settings.repository_path,
+                            &worktree.path,
+                            &self.settings.shared_directories,
+                            &self.settings.shared_files,
+                        ),
+                        latest_build: self
+                            .action_states
+                            .latest_build(&worktree_key, &self.settings.actions)
+                            .cloned(),
+                        results: self
+                            .action_states
+                            .actions_for(&worktree_key)
+                            .cloned()
+                            .unwrap_or_default(),
+                        shared_paths: self
+                            .settings
+                            .shared_directories
+                            .iter()
+                            .map(|relative| (false, relative))
+                            .chain(
+                                self.settings
+                                    .shared_files
+                                    .iter()
+                                    .map(|relative| (true, relative)),
+                            )
+                            .map(|(file, relative)| {
+                                let source = self.settings.repository_path.join(relative);
+                                let linked = if file {
+                                    has_shared_file_hardlinks(
+                                        &self.settings.repository_path,
+                                        &worktree.path,
+                                        std::slice::from_ref(relative),
+                                    )
+                                } else {
+                                    has_shared_directory_junctions(
+                                        &worktree.path,
+                                        std::slice::from_ref(relative),
+                                    )
+                                };
+                                let status = if !source.exists() {
+                                    "Missing in primary"
+                                } else if linked {
+                                    "Linked"
+                                } else if worktree.path.join(relative).exists() {
+                                    "Existing worktree copy"
+                                } else {
+                                    "Not linked"
+                                };
+                                SharedPathView {
+                                    file,
+                                    relative: relative.clone(),
+                                    status: status.to_owned(),
+                                    linked,
+                                }
+                            })
+                            .collect(),
+                    }
+                })
+                .collect(),
+            notice: self.notice.clone(),
+            busy,
+            revision,
+            force_stop: self.force_stop.and_then(|index| {
+                self.worktrees
+                    .get(index)
+                    .map(|worktree| worktree.path.clone())
+            }),
+        }
+    }
+    fn new(settings_path: Option<PathBuf>) -> Self {
+        let settings_path = settings_path.unwrap_or_else(|| {
+            settings::default_path().unwrap_or_else(|_| PathBuf::from("settings.json"))
+        });
+        let action_state_path = settings_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("action-results.json");
+        let mut settings = settings::load(&settings_path).unwrap_or_default();
+        apply_runtime_defaults(&mut settings);
+        let needs_settings = settings.repository_path.as_os_str().is_empty();
+        let (git_status_tx, git_status_rx) = mpsc::channel();
+        let mut action_states = match ActionStateStore::load(&action_state_path) {
+            Ok(states) => states,
+            Err(error) => {
+                logging::write("Error", "ActionState", error.to_string());
+                ActionStateStore::default()
+            }
+        };
+        let previous = std::mem::take(&mut action_states.worktrees);
+        for (path, results) in previous {
+            let normalized = action_states
+                .worktrees
+                .entry(key(Path::new(&path)))
+                .or_default();
+            for (id, result) in results {
+                if normalized
+                    .get(&id)
+                    .is_none_or(|existing| existing.started_at_ms <= result.started_at_ms)
+                {
+                    normalized.insert(id, result);
+                }
+            }
+        }
+        if let Err(error) = action_states.save(&action_state_path) {
+            logging::write("Error", "ActionState", error.to_string());
+        }
+        let mut app = Self {
+            settings_path,
+            action_state_path,
+            settings,
+            worktrees: Vec::new(),
+            runtimes: HashMap::new(),
+            action_states,
+            git_statuses: HashMap::new(),
+            git_status_tx,
+            git_status_rx,
+            git_scan_in_flight: false,
+            git_scan_requested: false,
+            last_git_scan: Instant::now() - Duration::from_secs(10),
+            notice: Notice::default(),
+            force_stop: None,
+        };
+        if needs_settings {
+            app.info("Choose a repository to get started");
+        } else if let Err(error) = app.refresh() {
+            app.error(error);
+        }
+        app
+    }
+
+    fn refresh(&mut self) -> AnyResult<()> {
+        self.clean_runtimes();
+        if self.settings.repository_path.as_os_str().is_empty() {
+            self.worktrees.clear();
+            return Ok(());
+        }
+        let git = self.git();
+        let version = git.version()?;
+        let root = git.repository_root()?;
+        let branches = git.local_branches()?;
+        self.worktrees = git.worktrees()?;
+        let keys = self
+            .worktrees
+            .iter()
+            .map(|worktree| key(&worktree.path))
+            .collect::<Vec<_>>();
+        if self.action_states.prune(&keys) {
+            self.save_action_states();
+        }
+        self.schedule_git_scan();
+        self.info(format!(
+            "{version}  ·  {} branches  ·  {} worktrees  ·  {}",
+            branches.len(),
+            self.worktrees.len(),
+            root.display()
+        ));
+        Ok(())
+    }
+
+    fn schedule_git_scan(&mut self) {
+        if self.git_scan_in_flight {
+            self.git_scan_requested = true;
+            return;
+        }
+        if self.worktrees.is_empty() {
+            return;
+        }
+        self.git_scan_requested = false;
+        let settings = self.settings.clone();
+        let worktrees = self
+            .worktrees
+            .iter()
+            .map(|worktree| worktree.path.clone())
+            .collect::<Vec<_>>();
+        let sender = self.git_status_tx.clone();
+        self.git_scan_in_flight = true;
+        self.last_git_scan = Instant::now();
+        std::thread::spawn(move || {
+            let git = GitRunner::new(&settings.git_executable, &settings.repository_path);
+            for path in worktrees {
+                let result = git.change_count(&path).map_err(|error| error.to_string());
+                if sender.send((key(&path), result)).is_err() {
+                    break;
+                }
+            }
+            let _ = sender.send((String::new(), Ok(0)));
+        });
+    }
+
+    fn git(&self) -> GitRunner {
+        GitRunner::new(
+            &self.settings.git_executable,
+            &self.settings.repository_path,
+        )
+    }
+
+    fn create_environment(&mut self, form: CreateRequest) -> AnyResult<()> {
+        let branch = form.branch.trim();
+        if branch.is_empty() || branch == "fix/" {
+            return Err("Branch is required".into());
+        }
+        let path = if form.path.trim().is_empty() {
+            default_worktree_path(&self.settings.worktrees_root, branch)?
+        } else {
+            PathBuf::from(form.path.trim())
+        };
+        if form.link_shared_directories {
+            if self.settings.shared_directories.is_empty() && self.settings.shared_files.is_empty()
+            {
+                return Err("Add at least one shared directory or file in Settings".into());
+            }
+            validate_shared_directories(
+                &self.settings.repository_path,
+                &self.settings.shared_directories,
+            )?;
+            validate_shared_files(&self.settings.repository_path, &self.settings.shared_files)?;
+        }
+        let service = WorktreeService::new(self.git());
+        match form.mode {
+            CreateMode::New => service.create_new(branch, form.base.trim(), &path)?,
+            CreateMode::Existing => service.create_existing(branch, &path)?,
+        };
+        let link_error = if form.link_shared_directories {
+            let linked_directories = create_shared_directory_junctions(
+                &self.settings.repository_path,
+                &path,
+                &self.settings.shared_directories,
+            );
+            match linked_directories {
+                Ok(directories) => create_shared_file_hardlinks(
+                    &self.settings.repository_path,
+                    &path,
+                    &self.settings.shared_files,
+                )
+                .err()
+                .map(|error| {
+                    let created_directories = directories
+                        .iter()
+                        .filter_map(|link| link.strip_prefix(&path).ok())
+                        .map(|relative| relative.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>();
+                    let _ = remove_shared_directory_junctions(&path, &created_directories);
+                    error.to_string()
+                }),
+                Err(error) => Some(error.to_string()),
+            }
+        } else {
+            None
+        };
+        self.refresh()?;
+        let index = self
+            .worktrees
+            .iter()
+            .position(|worktree| same_path(&worktree.path, &path));
+        if form.start_immediately {
+            let profile = if form.open_delphi
+                && self
+                    .settings
+                    .application("Delphi")
+                    .is_some_and(|profile| !profile.executable_path.as_os_str().is_empty())
+            {
+                "Delphi"
+            } else {
+                "Terminal"
+            };
+            if let Some(index) = index {
+                self.launch_named(index, profile, None)?;
+            }
+        };
+        if let Some(error) = link_error {
+            self.error(format!(
+                "Environment {branch} was created, but shared paths could not be linked: {error}"
+            ));
+        } else if form.link_shared_directories {
+            self.info(format!(
+                "Environment {branch} created with shared dependencies"
+            ));
+        } else {
+            self.info(format!("Environment {branch} created"));
+        }
+        Ok(())
+    }
+
+    fn save_settings(&mut self, updated: AppSettings) -> AnyResult<()> {
+        settings::save(&self.settings_path, &updated)?;
+        self.settings = updated;
+        apply_runtime_defaults(&mut self.settings);
+        self.refresh()?;
+        self.info("Settings saved");
+        Ok(())
+    }
+
+    fn environment(&self, index: usize) -> AnyResult<DevelopmentEnvironment> {
+        let worktree = self
+            .worktrees
+            .get(index)
+            .ok_or("Environment no longer exists")?;
+        Ok(DevelopmentEnvironment {
+            branch_name: worktree.branch_name().unwrap_or("(detached)").to_owned(),
+            worktree_path: worktree.path.clone(),
+            is_primary_worktree: index == 0,
+            status: if self.is_running(worktree) {
+                EnvironmentStatus::Running
+            } else {
+                EnvironmentStatus::Stopped
+            },
+            virtual_drive_letter: self.settings.virtual_drive_letter,
+        })
+    }
+
+    fn launch_named(&mut self, index: usize, name: &str, output: Option<PathBuf>) -> AnyResult<()> {
+        let environment = self.environment(index)?;
+        let mut profile = self
+            .settings
+            .application(name)
+            .cloned()
+            .ok_or_else(|| format!("Configure {name} executable in Settings"))?;
+        if profile.executable_path.as_os_str().is_empty() {
+            return Err(format!("Configure {name} executable in Settings").into());
+        }
+        if profile.working_directory.trim().is_empty() {
+            profile.working_directory = format!("{}:\\", self.settings.virtual_drive_letter);
+        }
+        if name.eq_ignore_ascii_case("VS Code") {
+            prepare_vs_code_profile(&mut profile, &environment)?;
+        }
+        let path_key = key(&environment.worktree_path);
+        let process =
+            ProcessLauncher::current_executable()?.launch(&environment, &profile, output)?;
+        let process_id = process.process_id();
+        self.runtimes
+            .entry(path_key)
+            .or_default()
+            .push(RuntimeProcess {
+                process,
+                action_run: None,
+            });
+        self.info(format!("Started {name} in process host {process_id}"));
+        Ok(())
+    }
+
+    fn launch_action(&mut self, index: usize, action_id: &str) -> AnyResult<()> {
+        let action = self
+            .settings
+            .actions
+            .iter()
+            .find(|action| action.id == action_id)
+            .cloned()
+            .ok_or("Configured action no longer exists")?;
+        let environment = self.environment(index)?;
+        let profile = action_profile(
+            &action,
+            self.settings.virtual_drive_letter,
+            &environment.worktree_path,
+        )?;
+        let log = logging::action_log_path(&action.name)?;
+        let process = ProcessLauncher::current_executable()?.launch(
+            &environment,
+            &profile,
+            Some(log.clone()),
+        )?;
+        let run_id = next_action_run_id();
+        let started_at_ms = unix_time_ms();
+        let worktree_key = key(&environment.worktree_path);
+        self.action_states.record_running(
+            &worktree_key,
+            &action,
+            run_id,
+            started_at_ms,
+            log.clone(),
+        );
+        self.save_action_states();
+        self.runtimes
+            .entry(worktree_key)
+            .or_default()
+            .push(RuntimeProcess {
+                process,
+                action_run: Some(ActiveActionRun {
+                    action_id: action.id.clone(),
+                    action: action.clone(),
+                    run_id,
+                    started: Instant::now(),
+                }),
+            });
+        self.info(format!("{} started · {}", action.name, log.display()));
+        Ok(())
+    }
+
+    fn request_stop(&mut self, index: usize) -> AnyResult<()> {
+        let worktree = self
+            .worktrees
+            .get(index)
+            .ok_or("Environment no longer exists")?;
+        let runtime_key = key(&worktree.path);
+        let Some(processes) = self.runtimes.get(&runtime_key) else {
+            self.info("Environment is already stopped");
+            return Ok(());
+        };
+        let mut remains = false;
+        for process in processes {
+            remains |= !process.process.request_stop(Duration::from_secs(3))?;
+        }
+        if remains {
+            self.force_stop = Some(index);
+        } else {
+            self.clean_runtimes();
+            self.info("Environment stopped");
+        }
+        Ok(())
+    }
+
+    fn force_stop(&mut self, index: usize) -> AnyResult<()> {
+        let worktree = self
+            .worktrees
+            .get(index)
+            .ok_or("Environment no longer exists")?;
+        if let Some(processes) = self.runtimes.get(&key(&worktree.path)) {
+            for process in processes {
+                process.process.force_stop()?;
+            }
+        }
+        self.clean_runtimes();
+        self.info("Environment force-stopped");
+        Ok(())
+    }
+
+    fn remove(&mut self, index: usize) -> AnyResult<()> {
+        if index == 0 {
+            return Err("The primary worktree cannot be removed".into());
+        }
+        let worktree = self
+            .worktrees
+            .get(index)
+            .ok_or("Environment no longer exists")?;
+        if self.is_running(worktree) {
+            return Err("Stop the environment before removing it".into());
+        }
+        let path = worktree.path.clone();
+        let git = self.git();
+        let removed_directories =
+            remove_shared_directory_junctions(&path, &self.settings.shared_directories)?;
+        let restore_directories = || {
+            let relative_directories = removed_directories
+                .iter()
+                .filter_map(|link| link.strip_prefix(&path).ok())
+                .map(|relative| relative.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            let _ = create_shared_directory_junctions(
+                &self.settings.repository_path,
+                &path,
+                &relative_directories,
+            );
+        };
+        match git.has_changes(&path) {
+            Ok(true) => {
+                restore_directories();
+                return Err(
+                    "This worktree has modified or untracked files and was not removed".into(),
+                );
+            }
+            Err(error) => {
+                restore_directories();
+                return Err(error.into());
+            }
+            Ok(false) => {}
+        }
+        let removed_files = match remove_shared_file_hardlinks(
+            &self.settings.repository_path,
+            &path,
+            &self.settings.shared_files,
+        ) {
+            Ok(files) => files,
+            Err(error) => {
+                restore_directories();
+                return Err(error.into());
+            }
+        };
+        let restore_links = || {
+            restore_directories();
+            let relative_files = removed_files
+                .iter()
+                .filter_map(|link| link.strip_prefix(&path).ok())
+                .map(|relative| relative.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            let _ = create_shared_file_hardlinks(
+                &self.settings.repository_path,
+                &path,
+                &relative_files,
+            );
+        };
+        if let Err(error) = WorktreeService::new(git).remove(&path) {
+            restore_links();
+            return Err(error.into());
+        }
+        self.refresh()?;
+        self.info(format!(
+            "Removed worktree {}. The branch was kept.",
+            path.display()
+        ));
+        Ok(())
+    }
+
+    fn clean_runtimes(&mut self) {
+        while let Ok((path, result)) = self.git_status_rx.try_recv() {
+            if path.is_empty() {
+                self.git_scan_in_flight = false;
+                if self.git_scan_requested {
+                    self.schedule_git_scan();
+                }
+            } else {
+                self.git_statuses.insert(path, result);
+            }
+        }
+        if self.last_git_scan.elapsed() >= Duration::from_secs(10) {
+            self.schedule_git_scan();
+        }
+        let mut completed = Vec::new();
+        for (worktree, processes) in &mut self.runtimes {
+            processes.retain(|runtime| match runtime.process.has_exited() {
+                Ok(false) => true,
+                Ok(true) | Err(_) => {
+                    if let Some(run) = &runtime.action_run {
+                        let exit_code = runtime.process.wait().unwrap_or(1) as i32;
+                        completed.push((
+                            worktree.clone(),
+                            run.action_id.clone(),
+                            run.run_id,
+                            exit_code,
+                            run.started.elapsed().as_millis() as u64,
+                        ));
+                    }
+                    false
+                }
+            });
+        }
+        self.runtimes.retain(|_, processes| !processes.is_empty());
+        for (worktree, action_id, run_id, exit_code, duration_ms) in completed {
+            self.action_states.record_finished(
+                &worktree,
+                &action_id,
+                run_id,
+                exit_code,
+                duration_ms,
+            );
+            self.save_action_states();
+        }
+    }
+
+    fn is_running(&self, worktree: &GitWorktree) -> bool {
+        self.runtimes
+            .get(&key(&worktree.path))
+            .is_some_and(|items| !items.is_empty())
+    }
+
+    fn save_action_states(&self) {
+        if let Err(error) = self.action_states.save(&self.action_state_path) {
+            logging::write("Error", "ActionState", error.to_string());
+        }
+    }
+
+    fn process_count(&self, worktree: &GitWorktree) -> usize {
+        self.runtimes.get(&key(&worktree.path)).map_or(0, Vec::len)
+    }
+
+    fn info(&mut self, text: impl Into<String>) {
+        self.notice = Notice {
+            text: text.into(),
+            is_error: false,
+        };
+    }
+
+    fn error(&mut self, error: impl std::fmt::Display) {
+        let text = error.to_string();
+        logging::write("Error", "UI", &text);
+        self.notice = Notice {
+            text,
+            is_error: true,
+        };
+    }
+}
+fn shared_path_counts(
+    primary: &Path,
+    worktree: &Path,
+    directories: &[String],
+    files: &[String],
+) -> (usize, usize, usize) {
+    let total = directories.len() + files.len();
+    if same_path(primary, worktree) {
+        return (total, total, 0);
+    }
+    let linked_directories = directories
+        .iter()
+        .filter(|path| has_shared_directory_junctions(worktree, &[(*path).clone()]))
+        .count();
+    let linked_files = files
+        .iter()
+        .filter(|path| has_shared_file_hardlinks(primary, worktree, &[(*path).clone()]))
+        .count();
+    let linked = linked_directories + linked_files;
+    (linked, total, total - linked)
+}
+
+pub(crate) fn action_profile(
+    action: &CommandAction,
+    drive_letter: char,
+    worktree: &Path,
+) -> AnyResult<ApplicationProfile> {
+    let drive_root = format!("{}:\\", drive_letter.to_ascii_uppercase());
+    if let Some(script) = &action.npm_script {
+        if !actions::worktree_has_npm_script(worktree, script)? {
+            return Err(format!(
+                "npm script '{script}' is not available: {} is missing or does not define it",
+                worktree.join("Client/package.json").display()
+            )
+            .into());
+        }
+        return Ok(ApplicationProfile {
+            name: action.name.clone(),
+            executable_path: cmd_executable_path(),
+            arguments: format!("/d /s /c \"npm.cmd run {script}\""),
+            working_directory: format!("{drive_root}Client"),
+        });
+    }
+    if action.command.trim().is_empty() {
+        return Err(format!("Configure command for '{}' in Settings", action.name).into());
+    }
+    let command = PathBuf::from(&action.command);
+    let extension = command
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    let working_directory = if action.working_directory.trim().is_empty() {
+        drive_root
+    } else {
+        action.working_directory.clone()
+    };
+    if extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat") {
+        Ok(ApplicationProfile {
+            name: action.name.clone(),
+            executable_path: cmd_executable_path(),
+            arguments: format!(
+                "/d /s /c \"{} {}\"",
+                quote_argument(&command).to_string_lossy(),
+                action.arguments
+            ),
+            working_directory,
+        })
+    } else {
+        Ok(ApplicationProfile {
+            name: action.name.clone(),
+            executable_path: command,
+            arguments: action.arguments.clone(),
+            working_directory,
+        })
+    }
+}
+
+fn cmd_executable_path() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join("cmd.exe")
+}
+
+pub fn action_result_text(result: &ActionRunResult) -> String {
+    match result.status {
+        ActionRunStatus::Running => "Running".to_owned(),
+        ActionRunStatus::Unknown => "Unknown (interrupted)".to_owned(),
+        ActionRunStatus::Succeeded => format!(
+            "Succeeded · {}",
+            format_duration(result.duration_ms.unwrap_or_default())
+        ),
+        ActionRunStatus::Failed => format!(
+            "Failed · exit {} · {}",
+            result.exit_code.unwrap_or(-1),
+            format_duration(result.duration_ms.unwrap_or_default())
+        ),
+    }
+}
+
+fn format_duration(milliseconds: u64) -> String {
+    if milliseconds < 1_000 {
+        format!("{milliseconds} ms")
+    } else {
+        format!("{:.1} s", milliseconds as f64 / 1_000.0)
+    }
+}
+
+fn unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn next_action_run_id() -> u64 {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    unix_time_ms().wrapping_shl(16) ^ NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn new_action_id() -> String {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    format!(
+        "action-{}-{}",
+        unix_time_ms(),
+        NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+fn prepare_vs_code_profile(
+    profile: &mut ApplicationProfile,
+    environment: &DevelopmentEnvironment,
+) -> AnyResult<()> {
+    let local = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not defined")?;
+    let user_data = PathBuf::from(local)
+        .join("ParallelDev")
+        .join("VSCode")
+        .join(safe_directory_name(&environment.branch_name));
+    std::fs::create_dir_all(&user_data)?;
+    let target = if profile.arguments.trim().is_empty() {
+        format!("{}:\\", environment.virtual_drive_letter)
+    } else {
+        profile.arguments.clone()
+    };
+    profile.arguments = format!(
+        "--new-window --user-data-dir {} {}",
+        quote_argument(&user_data).to_string_lossy(),
+        target
+    );
+    Ok(())
+}
+
+fn apply_runtime_defaults(settings: &mut AppSettings) {
+    if !settings.repository_path.as_os_str().is_empty()
+        && settings.worktrees_root.as_os_str().is_empty()
+    {
+        settings.worktrees_root =
+            PathBuf::from(format!("{}.worktrees", settings.repository_path.display()));
+    }
+    if settings.application("Terminal").is_none() {
+        settings.set_application(ApplicationProfile {
+            name: "Terminal".into(),
+            executable_path: PathBuf::from("cmd.exe"),
+            arguments: String::new(),
+            working_directory: format!("{}:\\", settings.virtual_drive_letter),
+        });
+    }
+    if settings.application("VS Code").is_none()
+        && let Some(executable_path) = discover_vs_code()
+    {
+        settings.set_application(ApplicationProfile {
+            name: "VS Code".into(),
+            executable_path,
+            arguments: format!("{}:\\", settings.virtual_drive_letter),
+            working_directory: format!("{}:\\", settings.virtual_drive_letter),
+        });
+    }
+}
+
+fn discover_vs_code() -> Option<PathBuf> {
+    let roots = [
+        std::env::var_os("LOCALAPPDATA").map(|path| PathBuf::from(path).join("Programs")),
+        std::env::var_os("ProgramFiles").map(PathBuf::from),
+        std::env::var_os("ProgramFiles(x86)").map(PathBuf::from),
+    ];
+    for (directory, executable) in [
+        ("Microsoft VS Code", "Code.exe"),
+        ("Microsoft VS Code Insiders", "Code - Insiders.exe"),
+    ] {
+        for root in roots.iter().flatten() {
+            let candidate = root.join(directory).join(executable);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+pub fn shell_open(path: &Path) -> AnyResult<()> {
+    let verb = wide("open");
+    let file = wide(path);
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if result <= 32 {
+        Err(format!(
+            "Could not open {} (ShellExecute error {result})",
+            path.display()
+        )
+        .into())
+    } else {
+        Ok(())
+    }
+}
+
+fn safe_directory_name(value: &str) -> String {
+    let value: String = value
+        .chars()
+        .map(|character| match character {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '-',
+            _ => character,
+        })
+        .collect();
+    let value = value.trim_matches([' ', '.', '-']);
+    if value.is_empty() {
+        "environment"
+    } else {
+        value
+    }
+    .to_owned()
+}
+
+fn key(path: &Path) -> String {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    absolute
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_start_matches(r"\\?\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+fn same_path(left: &Path, right: &Path) -> bool {
+    key(left) == key(right)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempWorktree(PathBuf);
+
+    impl TempWorktree {
+        fn new() -> Self {
+            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "ParallelDev-Action-Profile-{}-{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(path.join("Client")).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempWorktree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn npm_script_runs_from_environment_client_directory() {
+        let worktree = TempWorktree::new();
+        std::fs::write(
+            worktree.0.join("Client/package.json"),
+            r#"{"scripts":{"build":"vite build"}}"#,
+        )
+        .unwrap();
+        let action = CommandAction {
+            id: "client-build".to_owned(),
+            name: "Client build".to_owned(),
+            npm_script: Some("build".to_owned()),
+            ..CommandAction::default()
+        };
+
+        let profile = action_profile(&action, 'R', &worktree.0).unwrap();
+        assert_eq!(profile.executable_path, cmd_executable_path());
+        assert_eq!(profile.arguments, "/d /s /c \"npm.cmd run build\"");
+        assert_eq!(profile.working_directory, r"R:\Client");
+    }
+
+    #[test]
+    fn npm_script_reports_missing_or_branch_specific_manifest() {
+        let worktree = TempWorktree::new();
+        let action = CommandAction {
+            npm_script: Some("build".to_owned()),
+            ..CommandAction::default()
+        };
+
+        let error = action_profile(&action, 'R', &worktree.0).unwrap_err();
+        assert!(error.to_string().contains("Client/package.json"));
+    }
+}

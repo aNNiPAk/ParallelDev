@@ -2,6 +2,7 @@
 
 mod action_state;
 mod actions;
+mod app;
 mod environment;
 mod git;
 mod logging;
