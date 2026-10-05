@@ -212,7 +212,14 @@ pub fn run_process_host(request_path: &Path) -> AnyResult<i32> {
         command_line.push(&request.arguments);
     }
     let mut command_line = wide(command_line);
+    // Null application name lets Windows resolve bare executable names using its
+    // normal executable search. Explicit paths remain quoted in the command line.
     let executable = wide(&request.executable_path);
+    let application_name = if request.executable_path.components().count() == 1 {
+        std::ptr::null()
+    } else {
+        executable.as_ptr()
+    };
     let working_directory = wide(working_directory);
     let output_handle = request
         .output_path
@@ -231,7 +238,7 @@ pub fn run_process_host(request_path: &Path) -> AnyResult<i32> {
     // SAFETY: buffers and structs are live, and inherited output handle was explicitly created inheritable.
     if unsafe {
         CreateProcessW(
-            executable.as_ptr(),
+            application_name,
             command_line.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),

@@ -16,6 +16,14 @@ fn main() {
         eprintln!("ParallelDev could not initialize logging: {error}");
     }
     let arguments: Vec<_> = std::env::args_os().collect();
+    if arguments.len() == 3 && arguments[1] == "--scenario-test" {
+        if let Err(error) = verification::run_worktree_scenario(std::path::Path::new(&arguments[2]))
+        {
+            eprintln!("FAIL: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if arguments.len() == 3 && arguments[1] == "--process-host" {
         let code = match environment::run_process_host(std::path::Path::new(&arguments[2])) {
             Ok(code) => code,

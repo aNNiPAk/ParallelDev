@@ -144,8 +144,19 @@ impl WorktreeService {
 }
 
 fn paths_equal(left: &Path, right: &Path) -> bool {
-    left.to_string_lossy()
-        .eq_ignore_ascii_case(&right.to_string_lossy())
+    let normalize = |path: &Path| {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir().unwrap_or_default().join(path)
+        };
+        absolute
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    normalize(left) == normalize(right)
 }
 
 #[cfg(test)]
@@ -173,5 +184,18 @@ mod tests {
         )
         .unwrap();
         assert!(path.ends_with("feature-llm-settings"));
+    }
+
+    #[test]
+    fn matches_windows_paths_from_git_and_relative_user_input() {
+        assert!(paths_equal(
+            Path::new(r"D:\Work\Fix"),
+            Path::new("d:/work/fix/")
+        ));
+        let relative = Path::new("scenario-worktree");
+        assert!(paths_equal(
+            relative,
+            &std::env::current_dir().unwrap().join(relative)
+        ));
     }
 }

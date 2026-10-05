@@ -10,6 +10,214 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type AnyResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
+/// Full workflow using real Git and the same services/process host as the UI.
+pub fn run_worktree_scenario(executable: &Path) -> AnyResult<()> {
+    use crate::git::{GitRunner, WorktreeService};
+    let root = std::env::temp_dir().join(format!(
+        "ParallelDev scenario {}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    ));
+    fs::create_dir_all(&root)?;
+    let repository = root.join("Основной проект");
+    fs::create_dir_all(&repository)?;
+    let git = GitRunner::new(executable.canonicalize()?, &repository);
+    let version = git.version()?;
+    if version != "git version 2.24.0.windows.1" {
+        return Err(format!("Required git version 2.24.0.windows.1, found {version}").into());
+    }
+    println!("Testing {version}; fixture: {}", root.display());
+    git.run(None, ["init"])?;
+    git.run(None, ["config", "user.name", "ParallelDev scenario"])?;
+    git.run(None, ["config", "user.email", "scenario@example.invalid"])?;
+    fs::write(repository.join("environment.txt"), "primary")?;
+    create_stack_fixture(&repository)?;
+    fs::write(
+        repository.join(".gitignore"),
+        "node_modules/\nLibraries/\nBackend/dist/\nClient/dist/\n",
+    )?;
+    git.run(None, ["add", "."])?;
+    git.run(None, ["commit", "-m", "Scenario base"])?;
+    git.run(None, ["branch", "-M", "master"])?;
+    fs::write(repository.join("environment.txt"), "unsaved primary")?;
+    fs::write(repository.join("local-only.txt"), "untracked primary")?;
+    let before = git.run(None, ["status", "--porcelain"])?;
+    let service = WorktreeService::new(git.clone());
+    let worktree = root.join("Исправление с пробелами");
+    service.create_new("fix/scenario", "master", &worktree)?;
+    if git.worktrees()?.len() != 2 || git.local_branches()?.len() != 2 {
+        return Err("Git worktree/branch discovery failed".into());
+    }
+    if git.run(None, ["status", "--porcelain"])? != before {
+        return Err("Creating worktree changed the primary checkout".into());
+    }
+    fs::create_dir_all(repository.join("node_modules"))?;
+    fs::create_dir_all(repository.join("node_modules/fixture-dependency"))?;
+    fs::write(
+        repository.join("node_modules/fixture-dependency/index.js"),
+        "module.exports = 'dependency-v1';\n",
+    )?;
+    fs::write(
+        repository.join("node_modules/runtime.txt"),
+        "shared dependency",
+    )?;
+    crate::environment::create_shared_directory_junctions(
+        &repository,
+        &worktree,
+        &["node_modules".to_owned()],
+    )?;
+    if fs::read_to_string(worktree.join("node_modules/runtime.txt"))? != "shared dependency" {
+        return Err("Shared dependency junction failed".into());
+    }
+    fs::write(worktree.join("environment.txt"), "fix")?;
+    let launcher = ProcessLauncher::current_executable()?;
+    run_stack_fixture(&launcher, &repository, &worktree, &root)?;
+    let probe_exe = std::env::current_exe()?;
+    let primary_probe = launch_probe(&launcher, &probe_exe, &repository, "unsaved primary")?;
+    let fix_probe = launch_probe(&launcher, &probe_exe, &worktree, "fix")?;
+    if primary_probe.wait()? != 0 || fix_probe.wait()? != 0 {
+        return Err("Real worktree process isolation failed".into());
+    }
+    let environment = DevelopmentEnvironment {
+        branch_name: "fix/scenario".to_owned(),
+        worktree_path: worktree.clone(),
+        is_primary_worktree: false,
+        status: EnvironmentStatus::Starting,
+        virtual_drive_letter: 'R',
+    };
+    let profile = ApplicationProfile {
+        name: "Terminal short name".to_owned(),
+        executable_path: PathBuf::from("cmd.exe"),
+        arguments: "/d /c \"type R:\\environment.txt & exit /b 9\"".to_owned(),
+        working_directory: r"R:\".to_owned(),
+    };
+    let log = root.join("terminal.log");
+    let process = launcher.launch(&environment, &profile, Some(log.clone()))?;
+    if process.wait()? != 9 || !fs::read_to_string(&log)?.contains("fix") {
+        return Err("Short-name Terminal launch/exit/log failed".into());
+    }
+    if service.remove(&worktree).is_ok() || !worktree.exists() {
+        return Err("Dirty worktree was not protected from removal".into());
+    }
+    fs::write(worktree.join("environment.txt"), "primary")?;
+    crate::environment::remove_shared_directory_junctions(&worktree, &["node_modules".to_owned()])?;
+    service.remove(&worktree)?;
+    if git.worktrees()?.len() != 1
+        || !git
+            .local_branches()?
+            .iter()
+            .any(|branch| branch.name == "fix/scenario")
+    {
+        return Err("Removal did not preserve branch".into());
+    }
+    if git.run(None, ["status", "--porcelain"])? != before {
+        return Err("Scenario changed primary worktree status".into());
+    }
+    service.create_existing("fix/scenario", &worktree)?;
+    service.remove(&worktree)?;
+    run_npm_action_probe(&launcher, &root)?;
+    println!(
+        "PASS: dirty primary preserved; Unicode/spaced worktrees; shared dependencies; concurrent R:\\; Terminal exit/log; dirty removal refused; branch retained."
+    );
+    // Keep fixture and logs for inspection, including on failure.
+    Ok(())
+}
+
+fn create_stack_fixture(repository: &Path) -> AnyResult<()> {
+    fs::create_dir_all(repository.join("Backend"))?;
+    fs::create_dir_all(repository.join("Client"))?;
+    fs::create_dir_all(repository.join("Libraries"))?;
+    fs::write(
+        repository.join("Libraries/runtime.cjs"),
+        "module.exports = { version: 'shared-v1' };\n",
+    )?;
+    fs::write(
+        repository.join("Backend/build.cmd"),
+        "@echo off\r\nnode R:\\Backend\\build.cjs\r\nexit /b %errorlevel%\r\n",
+    )?;
+    let build = r#"const fs = require('fs');
+const path = require('path');
+const library = require('../Libraries/runtime.cjs');
+const dependency = require('fixture-dependency');
+const root = path.resolve(__dirname, '..');
+const marker = fs.readFileSync(path.join(root, 'environment.txt'), 'utf8');
+fs.mkdirSync(path.join(__dirname, 'dist'), { recursive: true });
+fs.writeFileSync(path.join(__dirname, 'dist', 'result.json'), JSON.stringify({ marker, library: library.version, dependency }));
+console.log('BUILD_OK', marker, library.version, process.cwd());
+"#;
+    fs::write(repository.join("Backend/build.cjs"), build)?;
+    fs::write(repository.join("Client/build.cjs"), build)?;
+    fs::write(
+        repository.join("Client/package.json"),
+        r#"{"name":"parallel-dev-frontend-fixture","private":true,"scripts":{"build":"node build.cjs","fail":"node -e \"process.exit(7)\""}}"#,
+    )?;
+    Ok(())
+}
+
+fn run_stack_fixture(
+    launcher: &ProcessLauncher,
+    primary: &Path,
+    fix: &Path,
+    root: &Path,
+) -> AnyResult<()> {
+    crate::environment::create_shared_directory_junctions(primary, fix, &["Libraries".to_owned()])?;
+    let mut processes = Vec::new();
+    for (label, path, marker) in [("primary", primary, "unsaved primary"), ("fix", fix, "fix")] {
+        let environment = DevelopmentEnvironment {
+            branch_name: label.to_owned(),
+            worktree_path: path.to_path_buf(),
+            is_primary_worktree: label == "primary",
+            status: EnvironmentStatus::Starting,
+            virtual_drive_letter: 'R',
+        };
+        for (name, command, npm_script) in [
+            ("Backend", r"R:\Backend\build.cmd", None),
+            ("Frontend", "", Some("build".to_owned())),
+        ] {
+            let action = CommandAction {
+                name: name.to_owned(),
+                command: command.to_owned(),
+                npm_script,
+                ..CommandAction::default()
+            };
+            let profile = crate::ui::action_profile(&action, 'R', path)?;
+            let log = root.join(format!("{label}-{name}.log"));
+            let process = launcher.launch(&environment, &profile, Some(log.clone()))?;
+            processes.push((process, log, path.to_path_buf(), marker, name));
+        }
+    }
+    for (process, log, path, marker, name) in processes {
+        let code = process.wait()?;
+        let contents = fs::read_to_string(&log)?;
+        if code != 0 || !contents.contains("BUILD_OK") {
+            return Err(format!(
+                "{name} failed: exit {code}; log {}: {contents}",
+                log.display()
+            )
+            .into());
+        }
+        let directory = if name == "Backend" {
+            "Backend"
+        } else {
+            "Client"
+        };
+        let output: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join(directory).join("dist/result.json"))?)?;
+        if output["marker"] != marker
+            || output["library"] != "shared-v1"
+            || output["dependency"] != "dependency-v1"
+        {
+            return Err(
+                format!("{name} mixed worktree output or lost shared library: {output}").into(),
+            );
+        }
+    }
+    crate::environment::remove_shared_directory_junctions(fix, &["Libraries".to_owned()])?;
+    println!(
+        "PASS: four concurrent backend/frontend builds, npm, shared runtime library, independent worktree outputs and logs."
+    );
+    Ok(())
+}
+
 pub fn run_self_test() -> AnyResult<()> {
     let root = std::env::temp_dir().join(format!(
         "ParallelDev-Rust-PoC-{}-{}",

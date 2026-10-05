@@ -18,7 +18,21 @@ A zero exit code proves that two concurrent logon-session process hosts can inde
 
 The unit suite covers Git worktree porcelain parsing, Windows-safe worktree directory normalization, settings persistence, and Windows command-line argument quoting.
 
-## Manual acceptance
+## Git 2.24 real workflow regression
+
+Install the official MinGit 2.24.0.windows.1 archive into `.tools/git-2.24/portable`, then run:
+
+```powershell
+artifacts\rust\ParallelDev.exe --scenario-test .tools\git-2.24\portable\cmd\git.exe
+```
+
+The test requires the exact version (a newer Git fails the version gate). It uses real Git commands and production process/worktree services in a disposable repository, with dirty and untracked primary files, Unicode and spaces in paths, new and existing branches, shared dependency junctions, concurrent isolated drives, short-name `cmd.exe`, captured exit code/output, dirty-worktree removal refusal, and branch preservation. npm is tested when available without installing dependencies. Fixtures and logs stay in the printed temporary directory for inspection. The user's configured repository is untouched.
+
+This is a service/runtime regression test; the interactive Settings/card/stop confirmation flows still need GUI acceptance on the user's actual project.
+
+The generated repository contains `Backend/build.cmd` and a Node backend build, `Client/package.json` with frontend npm scripts, a shared `Libraries/runtime.cjs` runtime library, and a local package under shared `node_modules`. Four backend/frontend builds run concurrently in primary and bugfix environments. Each output must contain its own worktree marker and the expected library/dependency versions; each run has an independent log. No external project or npm installation step is used.
+
+## Interactive acceptance
 
 1. Configure the repository, worktrees root, Git executable, and application profiles through Settings. Verify both folder and file pickers.
 2. With uncommitted changes in the primary checkout, create a Quick Fix branch from the configured base branch.
