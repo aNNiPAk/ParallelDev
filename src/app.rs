@@ -50,6 +50,7 @@ pub struct SharedPathView {
 pub struct Snapshot {
     pub settings: AppSettings,
     pub branches: Vec<String>,
+    pub remote_branches: Vec<String>,
     pub environments: Vec<EnvironmentView>,
     pub notice: Notice,
     pub force_stop: Option<PathBuf>,
@@ -121,6 +122,7 @@ struct Workspace {
     settings: AppSettings,
     worktrees: Vec<GitWorktree>,
     branches: Vec<String>,
+    remote_branches: Vec<String>,
     runtimes: HashMap<String, Vec<RuntimeProcess>>,
     action_states: ActionStateStore,
     git_statuses: HashMap<String, Result<usize, String>>,
@@ -263,6 +265,7 @@ impl Workspace {
         Snapshot {
             settings: self.settings.clone(),
             branches: self.branches.clone(),
+            remote_branches: self.remote_branches.clone(),
             environments: self
                 .worktrees
                 .iter()
@@ -407,6 +410,7 @@ impl Workspace {
             settings,
             worktrees: Vec::new(),
             branches: Vec::new(),
+            remote_branches: Vec::new(),
             runtimes: HashMap::new(),
             action_states,
             git_statuses: HashMap::new(),
@@ -434,12 +438,14 @@ impl Workspace {
         if self.settings.repository_path.as_os_str().is_empty() {
             self.worktrees.clear();
             self.branches.clear();
+            self.remote_branches.clear();
             return Ok(());
         }
         let git = self.git();
         let version = git.version()?;
         let root = git.repository_root()?;
         let branches = git.local_branches()?;
+        self.remote_branches = git.remote_branches()?;
         self.worktrees = git.worktrees()?;
         self.submodules.retain(|path, _| {
             self.worktrees

@@ -98,6 +98,20 @@ impl WorktreeService {
         base: &str,
         path: &Path,
     ) -> Result<GitWorktree, GitError> {
+        if base.trim().is_empty() || base.starts_with('-') {
+            return Err(GitError {
+                command: "validate base branch".into(),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: "Select an existing base branch (local or remote, e.g. origin/master)."
+                    .into(),
+            });
+        }
+        self.git.run(None, ["rev-parse", "--verify", &format!("{base}^{{commit}}")])
+            .map_err(|mut error| {
+                error.stderr = format!("Base branch '{base}' is not available locally. Select an existing local or remote branch; if needed, fetch it in your Git client and Refresh. {}", error.stderr);
+                error
+            })?;
         let path_text = path.to_string_lossy().into_owned();
         self.git
             .run(None, ["worktree", "add", "-b", branch, &path_text, base])?;
@@ -162,6 +176,87 @@ fn paths_equal(left: &Path, right: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_base_worktree_with_git_2_24() {
+        let executable =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(".tools/git-2.24/portable/cmd/git.exe");
+        assert!(executable.is_file(), "Install the Git 2.24 test fixture");
+        let root = std::env::temp_dir().join(format!(
+            "ParallelDev remote base {} {}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let git = GitRunner::new(&executable, &root);
+        assert_eq!(git.version().unwrap(), "git version 2.24.0.windows.1");
+        git.run(None, ["init", "origin"]).unwrap();
+        let origin = root.join("origin");
+        git.run(Some(&origin), ["symbolic-ref", "HEAD", "refs/heads/master"])
+            .unwrap();
+        git.run(
+            Some(&origin),
+            [
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        )
+        .unwrap();
+        git.run(None, ["clone", "origin", "checkout"]).unwrap();
+        let checkout = root.join("checkout");
+        let git = GitRunner::new(&executable, &checkout);
+        git.run(None, ["checkout", "-b", "feature/current"])
+            .unwrap();
+        git.run(None, ["branch", "-d", "master"]).unwrap();
+        std::fs::write(checkout.join("local-work.txt"), "preserve me").unwrap();
+        let before = git.run(None, ["status", "--porcelain"]).unwrap();
+        assert_eq!(git.remote_branches().unwrap(), vec!["origin/master"]);
+        assert!(
+            !git.local_branches()
+                .unwrap()
+                .iter()
+                .any(|branch| branch.name == "master")
+        );
+        let service = WorktreeService::new(git.clone());
+        let failed_path = root.join("invalid");
+        let error = service
+            .create_new("fix/invalid", "master", &failed_path)
+            .unwrap_err();
+        assert!(error.to_string().contains("Base branch 'master'"));
+        assert!(!failed_path.exists());
+        assert!(
+            !git.local_branches()
+                .unwrap()
+                .iter()
+                .any(|branch| branch.name == "fix/invalid")
+        );
+        let worktree = service
+            .create_new("fix/remote", "origin/master", &root.join("remote worktree"))
+            .unwrap();
+        assert_eq!(worktree.branch_name(), Some("fix/remote"));
+        assert_eq!(
+            worktree.head,
+            git.run(None, ["rev-parse", "origin/master"])
+                .unwrap()
+                .trim()
+        );
+        assert_eq!(git.run(None, ["status", "--porcelain"]).unwrap(), before);
+        assert_eq!(
+            git.run(None, ["symbolic-ref", "--short", "HEAD"])
+                .unwrap()
+                .trim(),
+            "feature/current"
+        );
+    }
 
     #[test]
     fn parses_porcelain_records() {

@@ -144,6 +144,24 @@ impl GitRunner {
             .collect())
     }
 
+    pub fn remote_branches(&self) -> Result<Vec<String>, GitError> {
+        let output = self.run(
+            None,
+            [
+                "for-each-ref",
+                "--format=%(refname:short)%00%(symref)",
+                "refs/remotes",
+            ],
+        )?;
+        Ok(output
+            .lines()
+            .filter_map(|line| {
+                let (name, symbolic_target) = line.split_once('\0')?;
+                symbolic_target.is_empty().then(|| name.to_owned())
+            })
+            .collect())
+    }
+
     pub fn has_changes(&self, worktree: &Path) -> Result<bool, GitError> {
         self.run(Some(worktree), ["status", "--porcelain"])
             .map(|value| !value.is_empty())

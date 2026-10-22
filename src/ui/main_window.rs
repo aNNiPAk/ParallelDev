@@ -665,16 +665,28 @@ impl CreateView {
             .collect::<Vec<_>>();
         let no_available_branches = available.is_empty();
         let mut bases = snapshot.branches.clone();
-        if !settings.default_base_branch.is_empty()
-            && !bases.contains(&settings.default_base_branch)
-        {
-            bases.push(settings.default_base_branch.clone());
-        }
+        bases.extend(snapshot.remote_branches.iter().cloned());
         bases.sort();
         bases.dedup();
         let selected_base = bases
             .iter()
             .position(|branch| branch == &settings.default_base_branch)
+            .or_else(|| {
+                // A stale local default may have exactly one remote counterpart.
+                // Never silently choose between different remotes.
+                let matches = bases
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, branch)| {
+                        snapshot.remote_branches.contains(branch)
+                            && branch
+                                .split_once('/')
+                                .is_some_and(|(_, name)| name == settings.default_base_branch)
+                    })
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>();
+                (matches.len() == 1).then(|| matches[0])
+            })
             .map(gpui_kit::component::IndexPath::new);
         let mode = cx.new(|cx| {
             SelectState::new(
@@ -1720,6 +1732,43 @@ mod tests {
             assert_eq!(settings.vs_code_server_directory, "Backend");
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn remote_base_selection_preserves_remote_and_rejects_ambiguous_default(
+        cx: &mut TestAppContext,
+    ) {
+        for (locals, remotes, expected) in [
+            (
+                vec!["feature/current"],
+                vec!["origin/master"],
+                "origin/master",
+            ),
+            (vec!["master"], vec!["origin/master"], "master"),
+            (
+                vec!["feature/current"],
+                vec!["origin/master", "upstream/master"],
+                "",
+            ),
+            (vec!["main"], vec![], ""),
+        ] {
+            let snapshot = crate::app::Snapshot {
+                branches: locals.into_iter().map(String::from).collect(),
+                remote_branches: remotes.into_iter().map(String::from).collect(),
+                ..Default::default()
+            };
+            let (handle, form) = cx.update(|cx| {
+                gpui_kit::init(cx);
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| CreateView::new(&snapshot, true, window, cx))
+                })
+                .unwrap()
+            });
+            cx.update_window(handle, |_, _, cx| {
+                assert_eq!(form.read(cx).request(cx).base, expected);
+            })
+            .unwrap();
+        }
     }
 
     #[gpui_kit::test]

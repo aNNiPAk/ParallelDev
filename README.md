@@ -40,7 +40,7 @@ The GPUI main window uses a compact single-repository dashboard. Environment car
 
 Use the theme button to switch between the library's light and dark themes. Icons use the bundled Lucide SVG set. There is no application-specific widget toolkit or raster icon collection.
 
-New environment offers a searchable list of existing local branches; branches already checked out in another worktree are excluded. New branch and Quick Fix retain a name input and provide a searchable base-branch selector. Refresh reloads the branch list from the configured repository.
+New environment offers a searchable list of existing local branches; branches already checked out in another worktree are excluded. New branch and Quick Fix retain a name input and provide a searchable base-branch selector containing local and remote-tracking branches (for example `origin/master`, excluding symbolic remote HEAD aliases). A missing local default selects its remote counterpart only when exactly one exists; otherwise select a base explicitly. Invalid bases are rejected before creating a worktree. Refresh reloads locally available refs; it does not fetch. Fetch in your Git client first if a remote branch is not listed.
 
 The UI sends commands to the framework-independent workspace worker in `src/app.rs`. Git, worktree operations, process launching/stopping, shared paths and run-result persistence execute outside the UI thread. The worker publishes snapshots that GPUI views render; view entities hold only presentation and form state. Run `ParallelDev.exe --settings <test-settings.json>` to use an isolated test configuration.
 
