@@ -77,6 +77,7 @@ impl Default for CommandAction {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct AppSettings {
+    pub preparation: Option<crate::preparation::PreparationProfile>,
     pub repository_path: PathBuf,
     pub worktrees_root: PathBuf,
     pub virtual_drive_letter: char,
@@ -95,6 +96,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            preparation: None,
             repository_path: PathBuf::new(),
             worktrees_root: PathBuf::new(),
             virtual_drive_letter: 'R',

@@ -7,6 +7,7 @@ mod environment;
 mod git;
 mod logging;
 mod model;
+mod preparation;
 mod settings;
 mod ui;
 mod verification;

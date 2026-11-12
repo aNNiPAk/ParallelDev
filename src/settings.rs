@@ -86,6 +86,15 @@ fn sync_legacy_build(settings: &mut AppSettings) {
 }
 
 pub fn validate(settings: &AppSettings) -> SettingsResult<()> {
+    if let Some(profile) = &settings.preparation {
+        profile.validate(
+            settings
+                .shared_directories
+                .iter()
+                .chain(&settings.shared_files)
+                .cloned(),
+        )?;
+    }
     editor_relative_directory(&settings.vs_code_client_directory)?;
     editor_relative_directory(&settings.vs_code_server_directory)?;
     if !settings.virtual_drive_letter.is_ascii_alphabetic() {
