@@ -296,8 +296,26 @@ impl WorktreeService {
                     ),
                 ));
             }
-            // --all also includes fetched tags with unrelated history. They are not
-            // evidence of local work. Check actionable local refs independently.
+            // Most submodules have no extra history at all. Test all refs first;
+            // an empty result also proves that HEAD and every local branch are
+            // safe, avoiding separate ref enumeration and graph walks.
+            let unique = self.git.run(
+                Some(&module),
+                [
+                    "rev-list",
+                    "--max-count=1",
+                    "--all",
+                    "HEAD",
+                    "--not",
+                    commit,
+                    "--remotes",
+                ],
+            )?;
+            if unique.trim().is_empty() {
+                continue;
+            }
+            // --all includes fetched tags with unrelated history. Check local
+            // branches and stash independently before treating it as backup-only.
             let refs = self.git.run(
                 Some(&module),
                 [
@@ -331,30 +349,16 @@ impl WorktreeService {
             }
             // Preserve tag-only/custom-ref history rather than guessing whether
             // it was fetched or authored locally. The bundle must verify first.
-            let unique = self.git.run(
-                Some(&module),
-                [
-                    "rev-list",
-                    "--max-count=1",
-                    "--all",
-                    "HEAD",
-                    "--not",
-                    commit,
-                    "--remotes",
-                ],
-            )?;
-            if !unique.trim().is_empty() {
-                crate::logging::write(
-                    "Information",
-                    "Removal",
-                    format!(
-                        "Submodule={} extra tag/custom-ref history commit={} scheduled for recovery bundle",
-                        module.display(),
-                        unique.trim()
-                    ),
-                );
-                recovery.push(module);
-            }
+            crate::logging::write(
+                "Information",
+                "Removal",
+                format!(
+                    "Submodule={} extra tag/custom-ref history commit={} scheduled for recovery bundle",
+                    module.display(),
+                    unique.trim()
+                ),
+            );
+            recovery.push(module);
         }
         Ok(has_submodules)
     }
