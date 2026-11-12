@@ -3,6 +3,7 @@
 mod action_state;
 mod actions;
 mod app;
+mod editor_profile;
 mod environment;
 mod git;
 mod logging;

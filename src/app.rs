@@ -1542,14 +1542,55 @@ fn prepare_vs_code_profile(
         user_data = user_data.join(safe_directory_name(&profile.name));
     }
     std::fs::create_dir_all(&user_data)?;
+    let insiders = profile
+        .executable_path
+        .to_string_lossy()
+        .to_lowercase()
+        .contains("insiders");
+    if let Some(roaming) = std::env::var_os("APPDATA") {
+        let source = PathBuf::from(roaming)
+            .join(if insiders { "Code - Insiders" } else { "Code" })
+            .join("User");
+        crate::editor_profile::seed(&source, &user_data.join("User"))?;
+        logging::write(
+            "Debug",
+            "VSCode",
+            format!(
+                "Preferences source={} isolated_profile={} model_config_present={}; existing files kept",
+                source.display(),
+                user_data.display(),
+                source.join("chatLanguageModels.json").is_file()
+            ),
+        );
+    }
+    let extensions = std::env::var_os("USERPROFILE")
+        .map(|home| {
+            PathBuf::from(home)
+                .join(if insiders {
+                    ".vscode-insiders"
+                } else {
+                    ".vscode"
+                })
+                .join("extensions")
+        })
+        .filter(|path| path.is_dir());
+    let extensions_argument = extensions
+        .map(|path| {
+            format!(
+                " --extensions-dir {}",
+                quote_argument(&path).to_string_lossy()
+            )
+        })
+        .unwrap_or_default();
     let target = if profile.arguments.trim().is_empty() {
         format!("{}:\\", environment.virtual_drive_letter)
     } else {
         profile.arguments.clone()
     };
     profile.arguments = format!(
-        "--new-window --user-data-dir {} {}",
+        "--new-window --user-data-dir {}{} {}",
         quote_argument(&user_data).to_string_lossy(),
+        extensions_argument,
         target
     );
     Ok(())
