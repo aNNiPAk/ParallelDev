@@ -76,6 +76,7 @@ pub enum WorkspaceCommand {
     ForceStop(PathBuf),
     DismissStop,
     Remove(PathBuf),
+    ForceRemove(PathBuf),
     LinkDirectory(PathBuf, String),
     LinkFile(PathBuf, String, bool),
     InitializeSubmodules(PathBuf),
@@ -410,6 +411,7 @@ impl Workspace {
                 Ok(())
             }
             WorkspaceCommand::Remove(path) => self.remove(self.index(&path)?),
+            WorkspaceCommand::ForceRemove(path) => self.force_remove(self.index(&path)?),
             WorkspaceCommand::LinkDirectory(path, relative) => {
                 self.ensure_not_preparing(&path)?;
                 self.index(&path)?;
@@ -1162,6 +1164,28 @@ impl Workspace {
         }
         self.clean_runtimes();
         self.info("Environment force-stopped");
+        Ok(())
+    }
+
+    fn force_remove(&mut self, index: usize) -> AnyResult<()> {
+        let worktree = self
+            .worktrees
+            .get(index)
+            .ok_or("Environment no longer exists")?;
+        self.ensure_not_preparing(&worktree.path)?;
+        if index == 0 {
+            return Err("The primary worktree cannot be removed".into());
+        }
+        if self.is_running(worktree) {
+            return Err("Stop the environment before removing it".into());
+        }
+        let path = worktree.path.clone();
+        WorktreeService::new(self.git()).force_remove(&path)?;
+        self.refresh()?;
+        self.info(format!(
+            "Force removed worktree {}. The branch was kept.",
+            path.display()
+        ));
         Ok(())
     }
 

@@ -373,6 +373,21 @@ impl Dashboard {
                     menu = menu.item(PopupMenuItem::new("Shared paths…").on_click(move |_, window, cx| {
                         let _ = weak.update(cx, |view, cx| view.shared(&shared_env, window, cx));
                     }));
+                    let force_path = path.clone();
+                    let force_sender = sender.clone();
+                    menu = menu.item(PopupMenuItem::new("Force remove worktree…")
+                        .disabled(running || preparing).on_click(move |_, window, cx| {
+                            let force_path = force_path.clone();
+                            let force_sender = force_sender.clone();
+                            let description = format!("Worktree: {}\n\nThis permanently deletes local modified, untracked and ignored files, including files and local commits inside submodules. No backup is created. The worktree branch is kept. Stop all other tools using this worktree before proceeding. Junctions and symbolic links must be removed separately.\n\nIf the folder is already missing, only its Git worktree registration is removed.", force_path.display());
+                            window.open_alert_dialog(cx, move |dialog, _, _| {
+                                let force_path = force_path.clone();
+                                let force_sender = force_sender.clone();
+                                dialog.confirm().title("Permanently force remove worktree?")
+                                    .description(description.clone()).show_cancel(true)
+                                    .on_ok(move |_, _, _| { let _ = force_sender.send(WorkspaceCommand::ForceRemove(force_path.clone())); true })
+                            });
+                        }));
                 }
                 let path = path.clone();
                 let sender = sender.clone();

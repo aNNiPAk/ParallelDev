@@ -88,6 +88,55 @@ pub struct WorktreeService {
 }
 
 impl WorktreeService {
+    /// Explicit destructive operation. Never follows reparse points, including
+    /// the worktree root itself; Git must only operate on a registered checkout.
+    pub fn force_remove(&self, path: &Path) -> Result<(), GitError> {
+        let trees = self.git.worktrees()?;
+        if trees
+            .first()
+            .is_some_and(|tree| paths_equal(&tree.path, path))
+        {
+            return Err(removal_error(
+                path,
+                "The primary worktree cannot be removed",
+            ));
+        }
+        let tree = trees
+            .iter()
+            .find(|tree| paths_equal(&tree.path, path))
+            .ok_or_else(|| removal_error(path, "Path is not a registered worktree"))?;
+        if tree.is_locked {
+            return Err(removal_error(
+                path,
+                "Unlock this worktree before removing it",
+            ));
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => reject_reparse_points(path)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(removal_error(path, &error.to_string())),
+        }
+        crate::logging::write(
+            "Warning",
+            "Removal",
+            format!(
+                "User confirmed destructive removal: worktree={}",
+                path.display()
+            ),
+        );
+        let path_text = path.to_string_lossy().into_owned();
+        self.git
+            .run(None, ["worktree", "remove", "--force", &path_text])?;
+        crate::logging::write(
+            "Information",
+            "Removal",
+            format!(
+                "Forced removal completed: worktree={}; branch retained",
+                path.display()
+            ),
+        );
+        Ok(())
+    }
     pub fn new(git: GitRunner) -> Self {
         Self { git }
     }
@@ -469,6 +518,34 @@ fn removal_error(path: &Path, message: &str) -> GitError {
     }
 }
 
+fn reject_reparse_points(root: &Path) -> Result<(), GitError> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|error| removal_error(&path, &error.to_string()))?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(removal_error(
+                &path,
+                "Forced removal cannot safely traverse a junction or symbolic link; remove the link separately and retry",
+            ));
+        }
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(&path)
+                .map_err(|error| removal_error(&path, &error.to_string()))?
+            {
+                pending.push(
+                    entry
+                        .map_err(|error| removal_error(&path, &error.to_string()))?
+                        .path(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn paths_equal(left: &Path, right: &Path) -> bool {
     let normalize = |path: &Path| {
         let absolute = if path.is_absolute() {
@@ -488,6 +565,84 @@ fn paths_equal(left: &Path, right: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn force_remove_guards_and_missing_checkout_with_git_2_24() {
+        let executable =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(".tools/git-2.24/portable/cmd/git.exe");
+        let root = std::env::temp_dir().join(format!(
+            "ParallelDev force removal {}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let git = GitRunner::new(&executable, &root);
+        assert_eq!(git.version().unwrap(), "git version 2.24.0.windows.1");
+        git.run(None, ["init"]).unwrap();
+        git.run(
+            None,
+            [
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        )
+        .unwrap();
+        let service = WorktreeService::new(git.clone());
+        assert!(service.force_remove(&root).is_err());
+        assert!(service.force_remove(&root.join("unregistered")).is_err());
+        let worktree = root.with_extension("worktree");
+        service
+            .create_new("force-fixture", "HEAD", &worktree)
+            .unwrap();
+        std::fs::write(worktree.join("local.txt"), "local work").unwrap();
+        assert!(service.remove(&worktree).is_err());
+        let external = root.with_extension("external");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(external.join("keep.txt"), "preserved").unwrap();
+        junction::create(&external, worktree.join("shared")).unwrap();
+        assert!(service.force_remove(&worktree).is_err());
+        assert!(worktree.exists());
+        assert_eq!(
+            std::fs::read_to_string(external.join("keep.txt")).unwrap(),
+            "preserved"
+        );
+        junction::delete(worktree.join("shared")).unwrap();
+        std::fs::remove_dir(worktree.join("shared")).unwrap();
+        service.force_remove(&worktree).unwrap();
+        assert!(!worktree.exists());
+        assert!(
+            git.local_branches()
+                .unwrap()
+                .iter()
+                .any(|branch| branch.name == "force-fixture")
+        );
+        assert_eq!(
+            std::fs::read_to_string(external.join("keep.txt")).unwrap(),
+            "preserved"
+        );
+        let missing = root.with_extension("missing");
+        service
+            .create_new("missing-fixture", "HEAD", &missing)
+            .unwrap();
+        let moved = root.with_extension("moved");
+        std::fs::rename(&missing, &moved).unwrap();
+        service.force_remove(&missing).unwrap();
+        assert!(moved.exists());
+        assert!(
+            !git.worktrees()
+                .unwrap()
+                .iter()
+                .any(|tree| paths_equal(&tree.path, &missing))
+        );
+    }
 
     #[test]
     fn remote_base_worktree_with_git_2_24() {

@@ -504,6 +504,22 @@ pub(super) fn run(executable: &Path, root: &Path) -> AnyResult<()> {
     if git.run(None, ["status", "--porcelain"])? != before {
         return Err("Submodule preparation changed dirty primary checkout".into());
     }
+    let forced = root.join("Force removal fixture");
+    service.create_new("force-removal", "master", &forced)?;
+    git.initialize_submodules(&forced)?;
+    let local_file = forced.join("Dependencies/Library/Nested/local-only.txt");
+    fs::write(&local_file, "uncommitted submodule data")?;
+    if service.remove(&forced).is_ok() || !local_file.is_file() {
+        return Err("Ordinary removal failed to protect submodule data".into());
+    }
+    service.force_remove(&forced)?;
+    if forced.exists()
+        || !primary
+            .join("Dependencies/Library/Nested/version.txt")
+            .is_file()
+    {
+        return Err("Force removal failed or affected the primary checkout".into());
+    }
     println!(
         "PASS: Git 2.24 submodules: preparation, retry, guarded removal of initialized/uninitialized modules, dirty/ignored files, local-only commits and locked worktree protection."
     );
