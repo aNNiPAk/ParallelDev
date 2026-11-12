@@ -819,6 +819,15 @@ impl Workspace {
             CreateMode::New => service.create_new(branch, form.base.trim(), &path)?,
             CreateMode::Existing => service.create_existing(branch, &path)?,
         };
+        // A directory reused for a newly created worktree must not inherit a
+        // previous incarnation's Ready status, even at the same branch commit.
+        let previous = PreparationRecord::load(&self.preparation_root, &path)?;
+        let fresh = PreparationRecord {
+            backups: previous.backups,
+            ..Default::default()
+        };
+        fresh.save(&self.preparation_root, &path)?;
+        self.preparation_records.insert(key(&path), fresh);
         self.refresh()?;
         if form.link_shared_directories {
             let shared = self
