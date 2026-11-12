@@ -1,5 +1,7 @@
 mod files;
+mod runner;
 
+pub use runner::{PreparationEvent, PreparationRequest, busy, fetch, inspect, run};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::os::windows::fs::OpenOptionsExt;
@@ -462,5 +464,3 @@ mod tests {
         assert!(profile.validate(std::iter::once("Server".into())).is_err());
     }
 }
-
-

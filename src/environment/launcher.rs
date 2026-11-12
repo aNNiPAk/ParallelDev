@@ -9,6 +9,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::mem::{size_of, zeroed};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,15 +19,17 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, OPEN_ALWAYS,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, CreateProcessW, CreateProcessWithLogonW, GetExitCodeProcess,
-    LOGON_NETCREDENTIALS_ONLY, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, CreateProcessWithLogonW,
+    GetExitCodeProcess, LOGON_NETCREDENTIALS_ONLY, PROCESS_INFORMATION, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 
 type AnyResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct HostRequest {
+    #[serde(default)]
+    pub exclusive_guard: Option<PathBuf>,
     pub drive_letter: char,
     pub target_path: PathBuf,
     pub executable_path: PathBuf,
@@ -53,10 +56,21 @@ impl ProcessLauncher {
         application: &ApplicationProfile,
         output_path: Option<PathBuf>,
     ) -> AnyResult<ControlledProcess> {
+        self.launch_guarded(environment, application, output_path, None)
+    }
+
+    pub fn launch_guarded(
+        &self,
+        environment: &DevelopmentEnvironment,
+        application: &ApplicationProfile,
+        output_path: Option<PathBuf>,
+        exclusive_guard: Option<PathBuf>,
+    ) -> AnyResult<ControlledProcess> {
         let control_directory = runtime_directory()?;
         fs::create_dir_all(&control_directory)?;
         let request_path = control_directory.join("request.json");
         let request = HostRequest {
+            exclusive_guard,
             drive_letter: environment.virtual_drive_letter,
             target_path: environment.worktree_path.canonicalize()?,
             executable_path: application.executable_path.clone(),
@@ -79,6 +93,7 @@ impl ProcessLauncher {
         let mut startup: STARTUPINFOW = unsafe { zeroed() };
         startup.cb = size_of::<STARTUPINFOW>() as u32;
         let mut process: PROCESS_INFORMATION = unsafe { zeroed() };
+        let environment_block = inherited_environment()?;
         // SAFETY: all pointers refer to live, nul-terminated buffers and output structs.
         let created = unsafe {
             CreateProcessWithLogonW(
@@ -88,8 +103,8 @@ impl ProcessLauncher {
                 LOGON_NETCREDENTIALS_ONLY,
                 std::ptr::null(),
                 command_line.as_mut_ptr(),
-                0,
-                std::ptr::null(),
+                CREATE_UNICODE_ENVIRONMENT,
+                environment_block.as_ptr().cast(),
                 current_directory.as_ptr(),
                 &startup,
                 &mut process,
@@ -190,6 +205,21 @@ impl ControlledProcess {
 
 pub fn run_process_host(request_path: &Path) -> AnyResult<i32> {
     let request: HostRequest = serde_json::from_slice(&fs::read(request_path)?)?;
+    // Keep an optional exclusive lock for the full descendant-process lifetime,
+    // including when the UI that requested this process has already exited.
+    let _guard = request
+        .exclusive_guard
+        .as_ref()
+        .map(|path| {
+            fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(path)
+        })
+        .transpose()?;
     let mapping = DriveMapping::create(request.drive_letter, &request.target_path)?;
     logging::write(
         "Information",
@@ -408,9 +438,51 @@ fn runtime_directory() -> io::Result<PathBuf> {
 }
 
 fn unique_id() -> String {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    format!("{}-{nanos}", std::process::id())
+    format!(
+        "{}-{nanos}-{}",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+fn inherited_environment() -> io::Result<Vec<u16>> {
+    use windows_sys::Win32::System::Environment::{
+        FreeEnvironmentStringsW, GetEnvironmentStringsW,
+    };
+    // SAFETY: Windows returns a block terminated by two UTF-16 nul characters.
+    // Copy it before freeing the OS allocation, preserving hidden drive entries
+    // and Unicode values without logging any environment contents.
+    unsafe {
+        let block = GetEnvironmentStringsW();
+        if block.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut length = 0;
+        while *block.add(length) != 0 || *block.add(length + 1) != 0 {
+            length += 1;
+        }
+        let result = std::slice::from_raw_parts(block, length + 2).to_vec();
+        FreeEnvironmentStringsW(block);
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn process_environment_is_unicode_and_double_nul_terminated() {
+        let block = super::inherited_environment().unwrap();
+        assert!(block.ends_with(&[0, 0]));
+        let values = String::from_utf16_lossy(&block);
+        assert!(
+            values
+                .split('\0')
+                .any(|entry| entry.to_ascii_lowercase().starts_with("path="))
+        );
+    }
 }

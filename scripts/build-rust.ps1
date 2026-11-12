@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('check', 'test', 'clippy', 'release')]
+    [ValidateSet('check', 'test', 'clippy', 'debug', 'release')]
     [string]$Mode = 'release',
     [string]$LlvmBin = '',
     [string]$FxcPath = ''
@@ -46,6 +46,7 @@ try {
         'test' { @('test', '--target', 'x86_64-pc-windows-msvc', '--all-targets') }
         'clippy' { @('clippy', '--target', 'x86_64-pc-windows-msvc', '--all-targets', '--', '-D', 'warnings') }
         'release' { @('build', '--release', '--target', 'x86_64-pc-windows-msvc') }
+        'debug' { @('build', '--target', 'x86_64-pc-windows-msvc') }
     }
     & $cargoExe @arguments
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
