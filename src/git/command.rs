@@ -6,6 +6,8 @@ use std::fmt::{self, Display, Formatter};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 #[derive(Debug)]
@@ -68,20 +70,76 @@ impl GitRunner {
                 .collect::<Vec<_>>()
                 .join(" ")
         );
-        logging::write("Debug", "Git", format!("Running {display}"));
+        static NEXT_COMMAND: AtomicU64 = AtomicU64::new(1);
+        let id = format!(
+            "{}-{}",
+            std::process::id(),
+            NEXT_COMMAND.fetch_add(1, Ordering::Relaxed)
+        );
+        let cwd = directory.unwrap_or(&self.repository);
+        let started = Instant::now();
+        logging::write(
+            "Debug",
+            "Git",
+            format!("command={id} cwd={} Running {display}", cwd.display()),
+        );
         let output = Command::new(&self.executable)
             .args(&arguments)
-            .current_dir(directory.unwrap_or(&self.repository))
+            .current_dir(cwd)
             .creation_flags(CREATE_NO_WINDOW)
             .output()
-            .map_err(|error| GitError {
-                command: display.clone(),
-                exit_code: None,
-                stdout: String::new(),
-                stderr: error.to_string(),
+            .map_err(|error| {
+                logging::write(
+                    "Error",
+                    "Git",
+                    format!(
+                        "command={id} cwd={} spawn failed after {} ms: {error}",
+                        cwd.display(),
+                        started.elapsed().as_millis()
+                    ),
+                );
+                GitError {
+                    command: display.clone(),
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: error.to_string(),
+                }
             })?;
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        logging::write(
+            "Debug",
+            "Git",
+            format!(
+                "command={id} completed exit={} duration_ms={} stdout_bytes={} stderr_bytes={}",
+                output
+                    .status
+                    .code()
+                    .map_or_else(|| "unknown".into(), |code| code.to_string()),
+                started.elapsed().as_millis(),
+                output.stdout.len(),
+                output.stderr.len()
+            ),
+        );
+        // Never dump index/manifests or file contents. Only expose concise metadata
+        // useful to distinguish blockers from successful background polling.
+        let first = arguments
+            .first()
+            .and_then(|value| value.to_str())
+            .unwrap_or("");
+        if !output.status.success()
+            || matches!(first, "status" | "rev-list" | "--version") && !stdout.trim().is_empty()
+        {
+            logging::write(
+                "Debug",
+                "Git",
+                format!(
+                    "command={id} output={} stderr={}",
+                    logging::diagnostic_preview(&stdout),
+                    logging::diagnostic_preview(&stderr)
+                ),
+            );
+        }
         if !output.status.success() {
             return Err(GitError {
                 command: display,
@@ -160,11 +218,6 @@ impl GitRunner {
                 symbolic_target.is_empty().then(|| name.to_owned())
             })
             .collect())
-    }
-
-    pub fn has_changes(&self, worktree: &Path) -> Result<bool, GitError> {
-        self.run(Some(worktree), ["status", "--porcelain"])
-            .map(|value| !value.is_empty())
     }
 
     pub fn change_count(&self, worktree: &Path) -> Result<usize, GitError> {

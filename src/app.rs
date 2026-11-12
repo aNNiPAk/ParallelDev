@@ -1179,32 +1179,58 @@ impl Workspace {
         }
         let path = worktree.path.clone();
         let git = self.git();
+        crate::logging::write(
+            "Information",
+            "Removal",
+            format!("Requested worktree removal: {}", path.display()),
+        );
         let removed_directories =
             remove_shared_directory_junctions(&path, &self.settings.shared_directories)?;
+        crate::logging::write(
+            "Debug",
+            "Removal",
+            format!(
+                "worktree={} detached_shared_junctions={}",
+                path.display(),
+                removed_directories.len()
+            ),
+        );
         let restore_directories = || {
             let relative_directories = removed_directories
                 .iter()
                 .filter_map(|link| link.strip_prefix(&path).ok())
                 .map(|relative| relative.to_string_lossy().into_owned())
                 .collect::<Vec<_>>();
-            let _ = create_shared_directory_junctions(
+            if let Err(error) = create_shared_directory_junctions(
                 &self.settings.repository_path,
                 &path,
                 &relative_directories,
-            );
-        };
-        match git.has_changes(&path) {
-            Ok(true) => {
-                restore_directories();
-                return Err(
-                    "This worktree has modified or untracked files and was not removed".into(),
+            ) {
+                crate::logging::write(
+                    "Error",
+                    "Removal",
+                    format!(
+                        "worktree={} shared junction restoration failed: {error}",
+                        path.display()
+                    ),
                 );
+            }
+        };
+        match git.run(Some(&path), ["status", "--porcelain"]) {
+            Ok(status) if !status.is_empty() => {
+                restore_directories();
+                return Err(format!(
+                    "Worktree {} has modified or untracked files and was not removed: {}",
+                    path.display(),
+                    crate::logging::diagnostic_preview(&status)
+                )
+                .into());
             }
             Err(error) => {
                 restore_directories();
                 return Err(error.into());
             }
-            Ok(false) => {}
+            Ok(_) => {}
         }
         let removed_files = match remove_shared_file_hardlinks(
             &self.settings.repository_path,
@@ -1224,11 +1250,18 @@ impl Workspace {
                 .filter_map(|link| link.strip_prefix(&path).ok())
                 .map(|relative| relative.to_string_lossy().into_owned())
                 .collect::<Vec<_>>();
-            let _ = create_shared_file_hardlinks(
-                &self.settings.repository_path,
-                &path,
-                &relative_files,
-            );
+            if let Err(error) =
+                create_shared_file_hardlinks(&self.settings.repository_path, &path, &relative_files)
+            {
+                crate::logging::write(
+                    "Error",
+                    "Removal",
+                    format!(
+                        "worktree={} shared hardlink restoration failed: {error}",
+                        path.display()
+                    ),
+                );
+            }
         };
         let bundles = match WorktreeService::new(git).remove(&path) {
             Ok(bundles) => bundles,
@@ -1237,6 +1270,15 @@ impl Workspace {
                 return Err(error.into());
             }
         };
+        crate::logging::write(
+            "Information",
+            "Removal",
+            format!(
+                "Git removed worktree={}; recovery_bundles={}; branch retained",
+                path.display(),
+                bundles.len()
+            ),
+        );
         self.refresh()?;
         let mut message = format!("Removed worktree {}. The branch was kept.", path.display());
         if let Some(bundle) = bundles.first() {

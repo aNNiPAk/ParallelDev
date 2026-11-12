@@ -126,6 +126,12 @@ impl WorktreeService {
     }
 
     pub fn remove(&self, path: &Path) -> Result<Vec<PathBuf>, GitError> {
+        let started = std::time::Instant::now();
+        crate::logging::write(
+            "Information",
+            "Removal",
+            format!("Safety checks started: worktree={}", path.display()),
+        );
         let worktrees = self.git.worktrees()?;
         if worktrees
             .first()
@@ -150,8 +156,26 @@ impl WorktreeService {
         }
         let mut recovery = Vec::new();
         let has_submodules = self.check_removal(path, &mut recovery)?;
+        crate::logging::write(
+            "Information",
+            "Removal",
+            format!(
+                "Safety checks passed: worktree={} duration_ms={} has_submodules={has_submodules} recovery_modules={}",
+                path.display(),
+                started.elapsed().as_millis(),
+                recovery.len()
+            ),
+        );
         let bundles = self.back_up_submodule_refs(&recovery)?;
         let path_text = path.to_string_lossy().into_owned();
+        crate::logging::write(
+            "Information",
+            "Removal",
+            format!(
+                "Deleting worktree={} force_for_submodules={has_submodules}",
+                path.display()
+            ),
+        );
         if has_submodules {
             // Git 2.24 refuses even clean initialized submodules without --force.
             // Never use it until the independent recursive safety checks pass.
@@ -160,6 +184,16 @@ impl WorktreeService {
         } else {
             self.git.run(None, ["worktree", "remove", &path_text])?;
         }
+        crate::logging::write(
+            "Information",
+            "Removal",
+            format!(
+                "Removal completed: worktree={} total_duration_ms={} recovery_bundles={}",
+                path.display(),
+                started.elapsed().as_millis(),
+                bundles.len()
+            ),
+        );
         Ok(bundles)
     }
 
@@ -176,7 +210,10 @@ impl WorktreeService {
         if !status.is_empty() {
             return Err(removal_error(
                 path,
-                "Modified or untracked files; commit or save them before removal",
+                &format!(
+                    "Modified or untracked files; commit or save them before removal. Status: {}",
+                    crate::logging::diagnostic_preview(&status)
+                ),
             ));
         }
         let index = self.git.run(Some(path), ["ls-files", "--stage", "-z"])?;
@@ -216,6 +253,14 @@ impl WorktreeService {
                 }
             }
             let module = path.join(relative);
+            crate::logging::write(
+                "Debug",
+                "Removal",
+                format!(
+                    "Inspect submodule={} recorded_commit={commit}",
+                    module.display()
+                ),
+            );
             if !module.join(".git").exists() {
                 match std::fs::read_dir(&module) {
                     Ok(mut entries) => {
@@ -245,7 +290,10 @@ impl WorktreeService {
             if !ignored.is_empty() {
                 return Err(removal_error(
                     &module,
-                    "Ignored local files would be lost; save or remove them explicitly",
+                    &format!(
+                        "Ignored local files would be lost; save or remove them explicitly. Paths: {}",
+                        crate::logging::diagnostic_preview(&ignored)
+                    ),
                 ));
             }
             // --all also includes fetched tags with unrelated history. They are not
@@ -296,6 +344,15 @@ impl WorktreeService {
                 ],
             )?;
             if !unique.trim().is_empty() {
+                crate::logging::write(
+                    "Information",
+                    "Removal",
+                    format!(
+                        "Submodule={} extra tag/custom-ref history commit={} scheduled for recovery bundle",
+                        module.display(),
+                        unique.trim()
+                    ),
+                );
                 recovery.push(module);
             }
         }
@@ -326,6 +383,17 @@ impl WorktreeService {
         let mut bundles = Vec::new();
         for (index, module) in modules.iter().enumerate() {
             let bundle = directory.join(format!("submodule-{index}.bundle"));
+            crate::logging::write(
+                "Information",
+                "Removal",
+                format!(
+                    "Creating recovery bundle {}/{}: module={} destination={}",
+                    index + 1,
+                    modules.len(),
+                    module.display(),
+                    bundle.display()
+                ),
+            );
             self.git.run(
                 Some(module),
                 [
@@ -384,6 +452,11 @@ impl WorktreeService {
 }
 
 fn removal_error(path: &Path, message: &str) -> GitError {
+    crate::logging::write(
+        "Warning",
+        "Removal",
+        format!("Removal blocked: path={} reason={message}", path.display()),
+    );
     GitError {
         command: "validate worktree removal".into(),
         exit_code: None,
