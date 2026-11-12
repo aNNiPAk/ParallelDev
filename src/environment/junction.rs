@@ -1,11 +1,13 @@
 use crate::win::{OwnedHandle, wide};
 use std::fs;
 use std::io::{self, Read};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-    OPEN_EXISTING,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileAttributeTagInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, OPEN_EXISTING,
 };
 
 pub fn validate_shared_directories(
@@ -39,7 +41,7 @@ pub fn create_shared_directory_junctions(
         let destination = target_worktree.join(relative);
         let result = (|| -> io::Result<bool> {
             if fs::symlink_metadata(&destination).is_ok() {
-                if junction::exists(&destination)? {
+                if is_directory_junction(&destination)? {
                     return Ok(false);
                 }
                 return Err(io::Error::new(
@@ -76,12 +78,66 @@ pub fn remove_shared_directory_junctions(
     let mut removed = Vec::new();
     for relative in directories {
         let path = worktree.join(relative);
-        if junction::exists(&path)? {
-            delete_junction(&path)?;
+        if is_directory_junction(&path)? {
+            delete_junction(&path).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("Cannot unlink junction {}: {error}", path.display()),
+                )
+            })?;
             removed.push(path);
         }
     }
     Ok(removed)
+}
+
+// Do not ask FSCTL_GET_REPARSE_POINT about ordinary directories (Windows error 4390).
+// Open the link itself so dangling junctions are identified and removable as well.
+fn is_directory_junction(path: &Path) -> io::Result<bool> {
+    let inspect = || -> io::Result<bool> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            return Ok(false);
+        }
+        let encoded = wide(path);
+        // SAFETY: encoded is nul-terminated; the returned handle is owned below.
+        let handle = OwnedHandle::new(unsafe {
+            CreateFileW(
+                encoded.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        })?;
+        let mut info: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+        // SAFETY: info is writable and the handle remains live for this call.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                handle.raw(),
+                FileAttributeTagInfo,
+                (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+                std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // IO_REPARSE_TAG_MOUNT_POINT (junction), not a symbolic link or other reparse tag.
+        Ok(info.ReparseTag == 0xA0000003)
+    };
+    inspect().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("Cannot inspect junction {}: {error}", path.display()),
+        )
+    })
 }
 
 fn delete_junction(path: &Path) -> io::Result<()> {
@@ -96,7 +152,7 @@ fn delete_junction(path: &Path) -> io::Result<()> {
 pub fn has_shared_directory_junctions(worktree: &Path, directories: &[String]) -> bool {
     directories
         .iter()
-        .any(|relative| junction::exists(worktree.join(relative)).unwrap_or(false))
+        .any(|relative| is_directory_junction(&worktree.join(relative)).unwrap_or(false))
 }
 
 pub fn validate_shared_files(primary_worktree: &Path, files: &[String]) -> io::Result<()> {
@@ -385,6 +441,86 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn removal_skips_ordinary_directories_files_and_missing_paths() {
+        let temp = TempTree::new();
+        fs::create_dir_all(temp.path().join("ordinary")).unwrap();
+        fs::write(
+            temp.path().join("ordinary/user.txt"),
+            b"keep directory contents",
+        )
+        .unwrap();
+        fs::write(temp.path().join("file"), b"keep file").unwrap();
+        let paths = vec!["ordinary".into(), "file".into(), "missing".into()];
+
+        assert!(
+            remove_shared_directory_junctions(temp.path(), &paths)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!has_shared_directory_junctions(temp.path(), &paths));
+        assert_eq!(
+            fs::read(temp.path().join("ordinary/user.txt")).unwrap(),
+            b"keep directory contents"
+        );
+        assert_eq!(fs::read(temp.path().join("file")).unwrap(), b"keep file");
+    }
+
+    #[test]
+    fn removal_handles_mixed_paths_and_dangling_junctions() {
+        let temp = TempTree::new();
+        let worktree = temp.path().join("worktree");
+        let target = temp.path().join("external");
+        let missing_target = temp.path().join("deleted-target");
+        fs::create_dir_all(worktree.join("ordinary")).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&missing_target).unwrap();
+        fs::write(target.join("keep.dll"), b"external data").unwrap();
+        junction::create(&target, worktree.join("live")).unwrap();
+        junction::create(&missing_target, worktree.join("dangling")).unwrap();
+        fs::remove_dir(&missing_target).unwrap();
+        let paths = vec![
+            "ordinary".into(),
+            "missing".into(),
+            "live".into(),
+            "dangling".into(),
+        ];
+
+        assert!(is_directory_junction(&worktree.join("dangling")).unwrap());
+        assert_eq!(
+            remove_shared_directory_junctions(&worktree, &paths).unwrap(),
+            vec![worktree.join("live"), worktree.join("dangling")]
+        );
+        assert!(worktree.join("ordinary").is_dir());
+        assert!(fs::symlink_metadata(worktree.join("live")).is_err());
+        assert!(fs::symlink_metadata(worktree.join("dangling")).is_err());
+        assert_eq!(fs::read(target.join("keep.dll")).unwrap(), b"external data");
+        assert!(
+            remove_shared_directory_junctions(&worktree, &paths)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn creating_junction_reports_existing_ordinary_directory_without_changing_it() {
+        let temp = TempTree::new();
+        let primary = temp.path().join("primary");
+        let worktree = temp.path().join("worktree");
+        fs::create_dir_all(primary.join("shared")).unwrap();
+        fs::create_dir_all(worktree.join("shared")).unwrap();
+        fs::write(worktree.join("shared/user.txt"), b"keep").unwrap();
+        let error =
+            create_shared_directory_junctions(&primary, &worktree, &["shared".into()]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(
+            error
+                .to_string()
+                .contains(&worktree.join("shared").display().to_string())
+        );
+        assert_eq!(fs::read(worktree.join("shared/user.txt")).unwrap(), b"keep");
     }
 
     #[test]
