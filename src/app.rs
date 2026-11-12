@@ -12,6 +12,9 @@ use crate::model::{
     AppSettings, ApplicationProfile, CommandAction, CommandActionKind, DevelopmentEnvironment,
     EnvironmentStatus, GitWorktree,
 };
+use crate::preparation::{
+    self, PreparationEvent, PreparationRecord, PreparationRequest, PreparationStatus,
+};
 use crate::settings;
 use crate::win::{quote_argument, wide};
 use std::collections::HashMap;
@@ -25,6 +28,7 @@ pub type AnyResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 #[derive(Clone)]
 pub struct EnvironmentView {
+    pub preparation: PreparationRecord,
     pub path: PathBuf,
     pub branch: String,
     pub primary: bool,
@@ -59,6 +63,10 @@ pub struct Snapshot {
 }
 
 pub enum WorkspaceCommand {
+    Prepare(PathBuf),
+    ConfirmPreparation(PathBuf, String),
+    RejectPreparation(PathBuf),
+    FetchDependencies,
     Refresh,
     Save(Box<AppSettings>),
     Create(CreateRequest),
@@ -104,6 +112,9 @@ impl WorkspaceClient {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
                 workspace.clean_runtimes();
+                if workspace.poll_preparations() {
+                    revision += 1;
+                }
                 if updates.send(workspace.snapshot(false, revision)).is_err() {
                     break;
                 }
@@ -117,6 +128,12 @@ impl WorkspaceClient {
 }
 
 struct Workspace {
+    preparation_records: HashMap<String, PreparationRecord>,
+    preparation_active: std::collections::HashSet<String>,
+    preparation_auto_start: HashMap<String, String>,
+    preparation_root: PathBuf,
+    preparation_tx: Sender<PreparationEvent>,
+    preparation_rx: Receiver<PreparationEvent>,
     settings_path: PathBuf,
     action_state_path: PathBuf,
     settings: AppSettings,
@@ -163,6 +180,7 @@ pub enum CreateMode {
 
 #[derive(Clone)]
 pub struct CreateRequest {
+    pub prepare: bool,
     pub mode: CreateMode,
     pub branch: String,
     pub base: String,
@@ -174,6 +192,152 @@ pub struct CreateRequest {
 }
 
 impl Workspace {
+    fn ensure_not_preparing(&self, path: &Path) -> AnyResult<()> {
+        if self.preparation_active.contains(&key(path)) || preparation::busy(path) {
+            return Err(
+                "This environment is being prepared; wait for preparation to finish".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn start_preparation(
+        &mut self,
+        path: &Path,
+        approval: Option<String>,
+        initialize_submodules: bool,
+    ) -> AnyResult<()> {
+        self.index(path)?;
+        self.ensure_not_preparing(path)?;
+        if self.runtimes.get(&key(path)).is_some_and(|p| !p.is_empty()) {
+            return Err("Stop the environment before preparing it".into());
+        }
+        if !self
+            .settings
+            .preparation
+            .as_ref()
+            .is_some_and(|p| p.enabled)
+        {
+            return Err("Enable a preparation profile in Settings".into());
+        }
+        if let Some(token) = &approval
+            && !self
+                .preparation_records
+                .get(&key(path))
+                .and_then(|r| r.conflict.as_ref())
+                .is_some_and(|c| c.token == *token)
+        {
+            return Err("This conflict is no longer current; prepare again".into());
+        }
+        if approval.is_some()
+            && self.preparation_records.get(&key(path)).is_some_and(|r| {
+                self.settings
+                    .preparation
+                    .as_ref()
+                    .is_none_or(|p| r.profile_hash != preparation::profile_hash(p))
+            })
+        {
+            return Err(
+                "The preparation profile changed; prepare again before confirming replacement"
+                    .into(),
+            );
+        }
+        let request = PreparationRequest {
+            settings: self.settings.clone(),
+            worktree: path.to_path_buf(),
+            state_root: self.preparation_root.clone(),
+            approval,
+            initialize_submodules,
+        };
+        let tx = self.preparation_tx.clone();
+        self.preparation_active.insert(key(path));
+        let record = self.preparation_records.entry(key(path)).or_default();
+        record.status = PreparationStatus::Preparing;
+        record.conflict = None;
+        std::thread::spawn(move || {
+            let path = request.worktree.clone();
+            if let Err(error) = preparation::run(request, tx.clone()) {
+                let _ = tx.send(PreparationEvent {
+                    path,
+                    finished: true,
+                    validation: false,
+                    record: PreparationRecord {
+                        status: PreparationStatus::Failed,
+                        message: error.to_string(),
+                        ..Default::default()
+                    },
+                });
+            }
+        });
+        self.info("Preparation started");
+        Ok(())
+    }
+
+    fn poll_preparations(&mut self) -> bool {
+        let mut completed = false;
+        while let Ok(event) = self.preparation_rx.try_recv() {
+            if event.path.as_os_str().is_empty() {
+                if event.record.status == PreparationStatus::Failed {
+                    self.error(event.record.message);
+                } else {
+                    self.info(event.record.message);
+                }
+                completed = true;
+                continue;
+            }
+            let path_key = key(&event.path);
+            if event.validation
+                && (self.preparation_active.contains(&path_key)
+                    || self
+                        .preparation_records
+                        .get(&path_key)
+                        .is_some_and(|r| r.status == PreparationStatus::NeedsConfirmation)
+                    || preparation::PreparationRecord::load(&self.preparation_root, &event.path)
+                        .is_ok_and(|r| r.run_id != event.record.run_id))
+            {
+                continue;
+            }
+            if !event.finished
+                && self.preparation_active.contains(&path_key)
+                && event.record.status != PreparationStatus::Preparing
+            {
+                continue;
+            }
+            if event.finished {
+                self.preparation_active.remove(&path_key);
+                self.submodule_generation += 1;
+                self.submodules.remove(&path_key);
+                self.schedule_git_scan();
+                completed = true;
+                if event.record.status == PreparationStatus::Failed {
+                    self.error(&event.record.message);
+                } else {
+                    self.info(format!(
+                        "Preparation {:?}: {}",
+                        event.record.status,
+                        event.path.display()
+                    ));
+                }
+            }
+            let ready = event.finished && event.record.status.ready();
+            let failed = event.finished && event.record.status == PreparationStatus::Failed;
+            self.preparation_records
+                .insert(path_key.clone(), event.record);
+            if failed {
+                self.preparation_auto_start.remove(&path_key);
+            }
+            if ready && let Some(name) = self.preparation_auto_start.remove(&path_key) {
+                let result = self
+                    .index(&event.path)
+                    .and_then(|index| self.launch_named(index, &name, None));
+                if let Err(error) = result {
+                    self.error(error);
+                }
+            }
+        }
+        completed
+    }
+
     fn index(&self, path: &Path) -> AnyResult<usize> {
         self.worktrees
             .iter()
@@ -183,6 +347,54 @@ impl Workspace {
 
     fn execute(&mut self, command: WorkspaceCommand) -> AnyResult<()> {
         match command {
+            WorkspaceCommand::Prepare(path) => {
+                self.preparation_auto_start.remove(&key(&path));
+                self.start_preparation(&path, None, self.settings.initialize_submodules)
+            }
+            WorkspaceCommand::ConfirmPreparation(path, token) => {
+                self.start_preparation(&path, Some(token), self.settings.initialize_submodules)
+            }
+            WorkspaceCommand::RejectPreparation(path) => {
+                self.ensure_not_preparing(&path)?;
+                let mut record = self
+                    .preparation_records
+                    .get(&key(&path))
+                    .cloned()
+                    .unwrap_or_default();
+                record.status = PreparationStatus::NotPrepared;
+                record.conflict = None;
+                record.message = "Replacement declined; existing content was preserved".into();
+                record.save(&self.preparation_root, &path)?;
+                self.preparation_records.insert(key(&path), record);
+                self.preparation_auto_start.remove(&key(&path));
+                Ok(())
+            }
+            WorkspaceCommand::FetchDependencies => {
+                let settings = self.settings.clone();
+                let tx = self.preparation_tx.clone();
+                std::thread::spawn(move || {
+                    let result = preparation::fetch(&settings);
+                    let _ = tx.send(PreparationEvent {
+                        path: PathBuf::new(),
+                        finished: true,
+                        validation: false,
+                        record: PreparationRecord {
+                            status: if result.is_ok() {
+                                PreparationStatus::Ready
+                            } else {
+                                PreparationStatus::Failed
+                            },
+                            message: result
+                                .err()
+                                .map(|e| e.to_string())
+                                .unwrap_or_else(|| "Dependency tags fetched".into()),
+                            ..Default::default()
+                        },
+                    });
+                });
+                self.info("Fetching dependency tags…");
+                Ok(())
+            }
             WorkspaceCommand::Refresh => self.refresh(),
             WorkspaceCommand::Save(settings) => self.save_settings(*settings),
             WorkspaceCommand::Create(request) => self.create_environment(request),
@@ -199,6 +411,7 @@ impl Workspace {
             }
             WorkspaceCommand::Remove(path) => self.remove(self.index(&path)?),
             WorkspaceCommand::LinkDirectory(path, relative) => {
+                self.ensure_not_preparing(&path)?;
                 self.index(&path)?;
                 self.git().protect_submodules(
                     &self.settings.repository_path,
@@ -214,6 +427,7 @@ impl Workspace {
                 Ok(())
             }
             WorkspaceCommand::LinkFile(path, relative, replace) => {
+                self.ensure_not_preparing(&path)?;
                 self.index(&path)?;
                 self.git().protect_submodules(
                     &self.settings.repository_path,
@@ -246,6 +460,7 @@ impl Workspace {
                 Ok(())
             }
             WorkspaceCommand::InitializeSubmodules(path) => {
+                self.ensure_not_preparing(&path)?;
                 self.index(&path)?;
                 if self
                     .runtimes
@@ -273,6 +488,11 @@ impl Workspace {
                 .map(|(index, worktree)| {
                     let worktree_key = key(&worktree.path);
                     EnvironmentView {
+                        preparation: self
+                            .preparation_records
+                            .get(&worktree_key)
+                            .cloned()
+                            .unwrap_or_default(),
                         path: worktree.path.clone(),
                         submodules: self.submodules.get(&worktree_key).cloned().unwrap_or_else(
                             || {
@@ -379,6 +599,11 @@ impl Workspace {
         apply_runtime_defaults(&mut settings);
         let needs_settings = settings.repository_path.as_os_str().is_empty();
         let (git_status_tx, git_status_rx) = mpsc::channel();
+        let (preparation_tx, preparation_rx) = mpsc::channel();
+        let preparation_root = settings_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("Preparation");
         let mut action_states = match ActionStateStore::load(&action_state_path) {
             Ok(states) => states,
             Err(error) => {
@@ -405,6 +630,12 @@ impl Workspace {
             logging::write("Error", "ActionState", error.to_string());
         }
         let mut app = Self {
+            preparation_records: HashMap::new(),
+            preparation_active: Default::default(),
+            preparation_auto_start: HashMap::new(),
+            preparation_root,
+            preparation_tx,
+            preparation_rx,
             settings_path,
             action_state_path,
             settings,
@@ -430,6 +661,19 @@ impl Workspace {
         } else if let Err(error) = app.refresh() {
             app.error(error);
         }
+        for worktree in &app.worktrees {
+            if let Some(record) = app.preparation_records.get_mut(&key(&worktree.path))
+                && record.status == PreparationStatus::NeedsConfirmation
+                && !preparation::busy(&worktree.path)
+            {
+                record.status = PreparationStatus::Unknown;
+                record.conflict = None;
+                record.message = "Preparation was interrupted; prepare again".into();
+                if let Err(error) = record.save(&app.preparation_root, &worktree.path) {
+                    logging::write("Error", "Preparation", error.to_string());
+                }
+            }
+        }
         app
     }
 
@@ -447,6 +691,25 @@ impl Workspace {
         let branches = git.local_branches()?;
         self.remote_branches = git.remote_branches()?;
         self.worktrees = git.worktrees()?;
+        for worktree in &self.worktrees {
+            if !self.preparation_active.contains(&key(&worktree.path)) {
+                match preparation::inspect(&self.settings, &worktree.path, &self.preparation_root) {
+                    Ok(record) => {
+                        self.preparation_records.insert(key(&worktree.path), record);
+                    }
+                    Err(error) => {
+                        self.preparation_records.insert(
+                            key(&worktree.path),
+                            PreparationRecord {
+                                status: PreparationStatus::Unknown,
+                                message: error.to_string(),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            }
+        }
         self.submodules.retain(|path, _| {
             self.worktrees
                 .iter()
@@ -488,11 +751,21 @@ impl Workspace {
             .collect::<Vec<_>>();
         let sender = self.git_status_tx.clone();
         let generation = self.submodule_generation;
+        let preparation_tx = self.preparation_tx.clone();
+        let preparation_root = self.preparation_root.clone();
         self.git_scan_in_flight = true;
         self.last_git_scan = Instant::now();
         std::thread::spawn(move || {
             let git = GitRunner::new(&settings.git_executable, &settings.repository_path);
             for path in worktrees {
+                if let Ok(record) = preparation::inspect(&settings, &path, &preparation_root) {
+                    let _ = preparation_tx.send(PreparationEvent {
+                        path: path.clone(),
+                        record,
+                        finished: false,
+                        validation: true,
+                    });
+                }
                 let result = git.change_count(&path).map_err(|error| error.to_string());
                 let submodules = git.submodule_state(&path).unwrap_or_else(|error| {
                     logging::write(
@@ -564,7 +837,12 @@ impl Workspace {
                 return Err(error.into());
             }
         }
-        if form.initialize_submodules {
+        let configured_preparation = self
+            .settings
+            .preparation
+            .as_ref()
+            .is_some_and(|p| p.enabled);
+        if form.initialize_submodules && !(configured_preparation && form.prepare) {
             self.prepare_submodules(&path)?;
         } else {
             let state = self.git().submodule_state(&path)?;
@@ -602,7 +880,28 @@ impl Workspace {
             .worktrees
             .iter()
             .position(|worktree| same_path(&worktree.path, &path));
+        if configured_preparation && form.prepare {
+            if let Some(error) = link_error {
+                return Err(format!("Environment created but shared paths failed: {error}").into());
+            }
+            if form.start_immediately {
+                let profile = if form.open_delphi
+                    && self
+                        .settings
+                        .application("Delphi")
+                        .is_some_and(|p| !p.executable_path.as_os_str().is_empty())
+                {
+                    "Delphi"
+                } else {
+                    "Terminal"
+                };
+                self.preparation_auto_start
+                    .insert(key(&path), profile.into());
+            }
+            return self.start_preparation(&path, None, form.initialize_submodules);
+        }
         if form.start_immediately
+            && !configured_preparation
             && self
                 .submodules
                 .get(&key(&path))
@@ -723,6 +1022,7 @@ impl Workspace {
 
     fn launch_named(&mut self, index: usize, name: &str, output: Option<PathBuf>) -> AnyResult<()> {
         let environment = self.environment(index)?;
+        self.ensure_not_preparing(&environment.worktree_path)?;
         let mut profile = if matches!(name, "VS Code Client" | "VS Code Server") {
             vs_code_folder_profile(&self.settings, &environment, name)?
         } else {
@@ -757,6 +1057,18 @@ impl Workspace {
 
     fn launch_action(&mut self, index: usize, action_id: &str) -> AnyResult<()> {
         let path = &self.worktrees[index].path;
+        self.ensure_not_preparing(path)?;
+        if self
+            .settings
+            .preparation
+            .as_ref()
+            .is_some_and(|p| p.enabled)
+            && !preparation::inspect(&self.settings, path, &self.preparation_root)?
+                .status
+                .ready()
+        {
+            return Err("Prepare this environment before running Build/scripts".into());
+        }
         if !self.git().submodule_state(path)?.is_ready() {
             return Err("Initialize/update submodules before building this environment".into());
         }
@@ -845,6 +1157,7 @@ impl Workspace {
     }
 
     fn remove(&mut self, index: usize) -> AnyResult<()> {
+        self.ensure_not_preparing(&self.worktrees[index].path)?;
         if index == 0 {
             return Err("The primary worktree cannot be removed".into());
         }

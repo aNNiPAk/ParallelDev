@@ -26,7 +26,11 @@ fn wait(worker: &WorkspaceClient, revision: u64) -> AnyResult<(Snapshot, bool)> 
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut saw_preparing = false;
     while Instant::now() < deadline {
-        let snapshot = worker.updates.recv_timeout(Duration::from_secs(10))?;
+        let snapshot = match worker.updates.recv_timeout(Duration::from_secs(1)) {
+            Ok(snapshot) => snapshot,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(error) => return Err(error.into()),
+        };
         for environment in &snapshot.environments {
             if environment.submodules == SubmoduleState::Initializing {
                 if !snapshot.busy || environment.submodules.is_ready() {
@@ -210,6 +214,7 @@ pub(super) fn run(executable: &Path, root: &Path) -> AnyResult<()> {
     worker
         .commands
         .send(WorkspaceCommand::Create(CreateRequest {
+            prepare: false,
             mode: CreateMode::Existing,
             branch: "newer".into(),
             base: "master".into(),
@@ -261,6 +266,7 @@ pub(super) fn run(executable: &Path, root: &Path) -> AnyResult<()> {
     worker
         .commands
         .send(WorkspaceCommand::Create(CreateRequest {
+            prepare: false,
             mode: CreateMode::Existing,
             branch: "broken".into(),
             base: "master".into(),
@@ -311,6 +317,7 @@ pub(super) fn run(executable: &Path, root: &Path) -> AnyResult<()> {
     worker
         .commands
         .send(WorkspaceCommand::Create(CreateRequest {
+            prepare: false,
             mode: CreateMode::New,
             branch: "skip-init".into(),
             base: "master".into(),

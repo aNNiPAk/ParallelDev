@@ -25,6 +25,8 @@ use gpui_kit::*;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
+#[path = "preparation.rs"]
+mod preparation_ui;
 
 gpui_kit::assets::icon_assets!(ActionIcons, [Code, Terminal, GitBranch, SunMoon, Trash]);
 
@@ -234,6 +236,39 @@ impl Dashboard {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut actions = h_flex().gap_2().flex_wrap();
+        let preparing = environment.preparation.status.busy();
+        let preparation_configured = self
+            .snapshot
+            .settings
+            .preparation
+            .as_ref()
+            .is_some_and(|p| p.enabled);
+        let preparation_ready = !preparation_configured || environment.preparation.status.ready();
+        if preparation_configured
+            && environment.preparation.status
+                == crate::preparation::PreparationStatus::NeedsConfirmation
+        {
+            let record = environment.preparation.clone();
+            let path = environment.path.clone();
+            let sender = self.workspace.commands.clone();
+            actions = actions.child(
+                Button::new(SharedString::from(format!(
+                    "{}-review-preparation",
+                    path.display()
+                )))
+                .label("Review replacement…")
+                .small()
+                .on_click(move |_, window, cx| {
+                    preparation_ui::details(
+                        record.clone(),
+                        path.clone(),
+                        sender.clone(),
+                        window,
+                        cx,
+                    );
+                }),
+            );
+        }
         for (name, icon) in [
             ("Delphi", IconName::Code),
             ("Terminal", IconName::Terminal),
@@ -247,7 +282,7 @@ impl Dashboard {
                     .label(name)
                     .icon(icon)
                     .small()
-                    .disabled(self.snapshot.busy)
+                    .disabled(self.snapshot.busy || preparing)
                     .on_click(move |_, _, _| {
                         let _ =
                             sender.send(WorkspaceCommand::Launch(path.clone(), name.to_owned()));
@@ -274,7 +309,12 @@ impl Dashboard {
                     .label(action.name.clone())
                     .small()
                     .tooltip(status)
-                    .disabled(self.snapshot.busy || !environment.submodules.is_ready())
+                    .disabled(
+                        self.snapshot.busy
+                            || preparing
+                            || !preparation_ready
+                            || !environment.submodules.is_ready(),
+                    )
                     .on_click(move |_, _, _| {
                         let _ = sender.send(WorkspaceCommand::Run(path.clone(), id.clone()));
                     }),
@@ -283,7 +323,7 @@ impl Dashboard {
         let sender = self.workspace.commands.clone();
         let path = environment.path.clone();
         let configured = self.snapshot.settings.actions.clone();
-        let submodules_ready = environment.submodules.is_ready();
+        let submodules_ready = environment.submodules.is_ready() && preparation_ready && !preparing;
         let results = environment.results.clone();
         let running = environment.processes > 0;
         let primary = environment.primary;
@@ -292,14 +332,25 @@ impl Dashboard {
         let more = Button::new(SharedString::from(format!("{}-more", path.display())))
             .icon(IconName::Ellipsis).accessibility_label("More environment actions").small().ghost().tooltip("Actions, logs and environment tools")
             .dropdown_menu(move |mut menu, _, _| {
+                if preparation_configured {
+                    let prep_sender = sender.clone(); let prep_path = path.clone();
+                    menu = menu.item(PopupMenuItem::new("Prepare / repeat preparation").disabled(running || preparing)
+                        .on_click(move |_, _, _| { let _ = prep_sender.send(WorkspaceCommand::Prepare(prep_path.clone())); }));
+                    let record = shared_env.preparation.clone(); let detail_path = path.clone(); let detail_sender = sender.clone();
+                    menu = menu.item(PopupMenuItem::new("Preparation details / conflicts / backups…").on_click(move |_, window, cx| {
+                        preparation_ui::details(record.clone(), detail_path.clone(), detail_sender.clone(), window, cx);
+                    }));
+                    let fetch_sender = sender.clone();
+                    menu = menu.item(PopupMenuItem::new("Fetch dependency tags").on_click(move |_, _, _| { let _ = fetch_sender.send(WorkspaceCommand::FetchDependencies); }));
+                }
                 let init_path = path.clone();
                 let init_sender = sender.clone();
                 menu = menu.item(PopupMenuItem::new("Initialize / update submodules")
-                    .disabled(running).on_click(move |_, _, _| { let _ = init_sender.send(WorkspaceCommand::InitializeSubmodules(init_path.clone())); }));
+                    .disabled(running || preparing).on_click(move |_, _, _| { let _ = init_sender.send(WorkspaceCommand::InitializeSubmodules(init_path.clone())); }));
                 let root_path = path.clone();
                 let root_sender = sender.clone();
                 menu = menu.item(PopupMenuItem::new("VS Code · repository root").icon(IconName::Code)
-                    .on_click(move |_, _, _| { let _ = root_sender.send(WorkspaceCommand::Launch(root_path.clone(), "VS Code".into())); }));
+                    .disabled(preparing).on_click(move |_, _, _| { let _ = root_sender.send(WorkspaceCommand::Launch(root_path.clone(), "VS Code".into())); }));
                 for action in &configured {
                     let sender = sender.clone();
                     let path = path.clone();
@@ -326,7 +377,7 @@ impl Dashboard {
                 let path = path.clone();
                 let sender = sender.clone();
                 menu.item(PopupMenuItem::new(if running { "Stop environment" } else { "Remove worktree" })
-                    .disabled(primary && !running).on_click(move |_, window, cx| {
+                    .disabled(preparing || (primary && !running)).on_click(move |_, window, cx| {
                         if running { let _ = sender.send(WorkspaceCommand::Stop(path.clone())); }
                         else {
                             let sender = sender.clone(); let path = path.clone();
@@ -352,7 +403,29 @@ impl Dashboard {
             .text_sm()
             .text_color(cx.theme().muted_foreground)
             .child(git)
-            .child(environment.submodules.description())
+            .child(
+                if preparation_configured
+                    && matches!(environment.submodules, crate::git::SubmoduleState::Absent)
+                {
+                    "Submodules: none".into()
+                } else {
+                    environment.submodules.description()
+                },
+            )
+            .when(preparation_configured, |row| {
+                row.child(format!(
+                    "Preparation {:?} · required {} · prepared {} · {}",
+                    environment.preparation.status,
+                    environment.preparation.required_version,
+                    environment.preparation.prepared_version,
+                    environment
+                        .preparation
+                        .steps
+                        .last()
+                        .map(|s| format!("{}: {}", s.name, s.status))
+                        .unwrap_or_default()
+                ))
+            })
             .child(format!(
                 "Shared {linked}/{total}{}",
                 if issues > 0 {
@@ -403,7 +476,10 @@ impl Dashboard {
                                 Tag::success()
                                     .small()
                                     .child(format!("Running · {}", environment.processes))
-                            } else if !environment.submodules.is_ready() {
+                            } else if !environment.submodules.is_ready()
+                                || !preparation_ready
+                                || preparing
+                            {
                                 Tag::warning().small().child("Not ready")
                             } else {
                                 Tag::secondary().small().child("Stopped")
@@ -635,6 +711,8 @@ fn value(input: &Entity<InputState>, cx: &App) -> String {
 }
 
 struct CreateView {
+    prepare: bool,
+    preparation_configured: bool,
     branch: Entity<InputState>,
     existing: Entity<SelectState<SearchableVec<SharedString>>>,
     base: Entity<SelectState<SearchableVec<SharedString>>>,
@@ -704,6 +782,8 @@ impl CreateView {
             });
         Self {
             branch: input(if quick { "fix/" } else { "" }, window, cx),
+            prepare: settings.preparation.as_ref().is_some_and(|p| p.enabled),
+            preparation_configured: settings.preparation.as_ref().is_some_and(|p| p.enabled),
             existing: cx.new(|cx| {
                 SelectState::new(SearchableVec::new(available), None, window, cx).searchable(true)
             }),
@@ -748,6 +828,7 @@ impl CreateView {
     fn request(&self, cx: &App) -> CreateRequest {
         let mode = self.create_mode(cx);
         CreateRequest {
+            prepare: self.prepare,
             mode,
             branch: if mode == CreateMode::New {
                 value(&self.branch, cx)
@@ -804,6 +885,10 @@ impl Render for CreateView {
                     .checked(self.initialize_submodules)
                     .on_click(cx.listener(|view, checked, _, cx| { view.initialize_submodules = *checked; cx.notify(); })),
             )
+            .when(self.preparation_configured, |view| view.child(
+                Checkbox::new("prepare-environment").label("Prepare environment using project profile")
+                    .checked(self.prepare).on_click(cx.listener(|view, checked, _, cx| { view.prepare = *checked; cx.notify(); })),
+            ))
             .child(
                 Checkbox::new("link-shared")
                     .label("Link configured shared paths")
@@ -952,6 +1037,7 @@ fn finish_path_pick(
 }
 
 struct SettingsView {
+    preparation: Entity<preparation_ui::PreparationSettings>,
     original: AppSettings,
     tab: usize,
     initialize_submodules: bool,
@@ -983,6 +1069,8 @@ impl SettingsView {
             .map(SharedString::from)
             .collect::<Vec<_>>();
         Self {
+            preparation: cx
+                .new(|cx| preparation_ui::PreparationSettings::new(&settings, window, cx)),
             initialize_submodules: settings.initialize_submodules,
             repository: input(settings.repository_path.display().to_string(), window, cx),
             worktrees: input(settings.worktrees_root.display().to_string(), window, cx),
@@ -1040,6 +1128,7 @@ impl SettingsView {
         settings.actions = self.actions.clone();
         settings.shared_directories = self.directories.clone();
         settings.shared_files = self.files.clone();
+        settings.preparation = self.preparation.read(cx).profile(cx)?;
         crate::settings::validate(&settings)?;
         Ok(settings)
     }
@@ -1390,6 +1479,12 @@ impl Render for SettingsView {
                 }
                 content = content.child(div().text_sm().text_color(cx.theme().muted_foreground).child("npm actions run from the selected environment's Client folder. Dependencies are not installed automatically."));
             }
+            4 => {
+                let repository = PathBuf::from(value(&self.repository, cx));
+                self.preparation
+                    .update(cx, |view, _| view.set_repository(repository));
+                content = content.child(self.preparation.clone());
+            }
             _ => {
                 for (file, entries) in [
                     (false, self.directories.clone()),
@@ -1441,9 +1536,15 @@ impl Render for SettingsView {
                     .segmented()
                     .selected_index(self.tab)
                     .children(
-                        ["Workspace", "Applications", "Actions", "Shared paths"]
-                            .into_iter()
-                            .map(Tab::from),
+                        [
+                            "Workspace",
+                            "Applications",
+                            "Actions",
+                            "Shared paths",
+                            "Preparation",
+                        ]
+                        .into_iter()
+                        .map(Tab::from),
                     )
                     .on_click(cx.listener(|view, index, _, cx| {
                         view.tab = *index;
@@ -1662,6 +1763,7 @@ mod tests {
         let path = std::path::PathBuf::from("C:/fixture");
         let snapshot = Snapshot {
             environments: vec![EnvironmentView {
+                preparation: Default::default(),
                 path: path.clone(),
                 branch: "master".into(),
                 primary: true,
@@ -1842,6 +1944,7 @@ mod tests {
                 "feature/long-name".to_owned(),
             ],
             environments: vec![EnvironmentView {
+                preparation: Default::default(),
                 path: "C:/fixture".into(),
                 branch: "master".to_owned(),
                 primary: true,

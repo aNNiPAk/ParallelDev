@@ -176,6 +176,7 @@ fn run_workspace_worker_scenario(
     worker
         .commands
         .send(WorkspaceCommand::Create(CreateRequest {
+            prepare: false,
             mode: CreateMode::Existing,
             branch: ready
                 .branches
@@ -462,3 +463,5 @@ pub fn run_probe(letter: char, expected: &str, child: bool) -> AnyResult<()> {
     }
     Ok(())
 }
+
+
