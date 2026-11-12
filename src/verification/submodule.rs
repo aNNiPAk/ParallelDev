@@ -347,11 +347,106 @@ pub(super) fn run(executable: &Path, root: &Path) -> AnyResult<()> {
     }
     junction::delete(&linked_module)?;
     fs::remove_dir(&linked_module)?;
+    fs::create_dir(&linked_module)?; // Restore the original empty, uninitialized gitlink directory.
+    // Exercise actual removal with Git 2.24, including checks that --force
+    // must not bypass, even when the user configured submodule ignores.
+    if service.remove(&primary).is_ok() {
+        return Err("Primary worktree removal was allowed".into());
+    }
+    let nested = existing.join("Dependencies/Library/Nested");
+    git.run(
+        Some(&existing),
+        ["config", "submodule.Dependencies/Library.ignore", "all"],
+    )?;
+    fs::write(nested.join("local.txt"), "unsaved nested data")?;
+    if service.remove(&existing).is_ok() || !nested.join("local.txt").is_file() {
+        return Err("Removal discarded nested untracked files".into());
+    }
+    fs::remove_file(nested.join("local.txt"))?;
+    fs::write(nested.join("version.txt"), "unsaved tracked data")?;
+    if service.remove(&existing).is_ok() {
+        return Err("Removal discarded nested tracked changes".into());
+    }
+    fs::write(nested.join("version.txt"), "nested-v1")?;
+
+    let excludes = root.join("removal-ignore.txt");
+    fs::write(&excludes, "local.cache\n")?;
+    git.run(
+        Some(&nested),
+        ["config", "core.excludesFile", &excludes.to_string_lossy()],
+    )?;
+    fs::write(nested.join("local.cache"), "ignored but valuable")?;
+    if service.remove(&existing).is_ok() || !nested.join("local.cache").is_file() {
+        return Err("Removal discarded ignored submodule data".into());
+    }
+    fs::remove_file(nested.join("local.cache"))?;
+
+    let tree = git.run(Some(&nested), ["rev-parse", "HEAD^{tree}"])?;
+    let private_commit = git.run(
+        Some(&nested),
+        [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            &leaf_v1,
+            "-m",
+            "Local-only commit",
+        ],
+    )?;
+    git.run(
+        Some(&nested),
+        ["update-ref", "refs/heads/local-only", private_commit.trim()],
+    )?;
+    if service.remove(&existing).is_ok() || !existing.is_dir() {
+        return Err("Removal discarded a local-only submodule branch".into());
+    }
+    git.run(Some(&nested), ["update-ref", "-d", "refs/heads/local-only"])?;
+
+    git.run(None, ["worktree", "lock", &existing.to_string_lossy()])?;
+    if service.remove(&existing).is_ok() {
+        return Err("Removal bypassed worktree lock".into());
+    }
+    git.run(None, ["worktree", "unlock", &existing.to_string_lossy()])?;
+    // The actor must use the same guarded removal, not only the service API.
+    worker
+        .commands
+        .send(WorkspaceCommand::Remove(existing.clone()))?;
+    let (removed, _) = wait(&worker, skipped_snapshot.revision)?;
+    if removed.notice.is_error || existing.exists() {
+        return Err(format!(
+            "Clean recursive submodule removal failed: {}",
+            removed.notice.text
+        )
+        .into());
+    }
+    fs::write(linked_module.join("local.txt"), "uninitialized module data")?;
+    if service.remove(&skipped).is_ok() || !linked_module.join("local.txt").is_file() {
+        return Err("Removal discarded files in an uninitialized submodule".into());
+    }
+    fs::remove_file(linked_module.join("local.txt"))?;
+    service.remove(&skipped)?;
+    if skipped.exists()
+        || !primary
+            .join("Dependencies/Library/Nested/version.txt")
+            .is_file()
+        || !git
+            .local_branches()?
+            .iter()
+            .any(|branch| branch.name == "existing")
+    {
+        return Err("Removal affected another checkout or deleted the branch".into());
+    }
     if git.run(None, ["status", "--porcelain"])? != before {
         return Err("Submodule preparation changed dirty primary checkout".into());
     }
     println!(
-        "PASS: Git 2.24 submodules: preparing/Ready, existing initialization, recursive branch-specific commits, shared-path guard, failure without auto-start and retry."
+        "PASS: Git 2.24 submodules: preparation, retry, guarded removal of initialized/uninitialized modules, dirty/ignored files, local-only commits and locked worktree protection."
     );
     Ok(())
 }

@@ -138,9 +138,137 @@ impl WorktreeService {
                 stderr: "the primary worktree cannot be removed".to_owned(),
             });
         }
+        let target = worktrees
+            .iter()
+            .find(|item| paths_equal(&item.path, path))
+            .ok_or_else(|| removal_error(path, "Path is not a registered worktree"))?;
+        if target.is_locked {
+            return Err(removal_error(
+                path,
+                "Unlock this worktree before removing it",
+            ));
+        }
+        let has_submodules = self.check_removal(path)?;
         let path_text = path.to_string_lossy().into_owned();
-        self.git.run(None, ["worktree", "remove", &path_text])?;
+        if has_submodules {
+            // Git 2.24 refuses even clean initialized submodules without --force.
+            // Never use it until the independent recursive safety checks pass.
+            self.git
+                .run(None, ["worktree", "remove", "--force", &path_text])?;
+        } else {
+            self.git.run(None, ["worktree", "remove", &path_text])?;
+        }
         Ok(())
+    }
+
+    fn check_removal(&self, path: &Path) -> Result<bool, GitError> {
+        let status = self.git.run(
+            Some(path),
+            [
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+            ],
+        )?;
+        if !status.is_empty() {
+            return Err(removal_error(
+                path,
+                "Modified or untracked files; commit or save them before removal",
+            ));
+        }
+        let index = self.git.run(Some(path), ["ls-files", "--stage", "-z"])?;
+        let mut has_submodules = false;
+        for entry in index
+            .split('\0')
+            .filter(|entry| entry.starts_with("160000 "))
+        {
+            has_submodules = true;
+            let (header, relative) = entry
+                .split_once('\t')
+                .ok_or_else(|| removal_error(path, "Invalid submodule index entry"))?;
+            let commit = header
+                .split_whitespace()
+                .nth(1)
+                .ok_or_else(|| removal_error(path, "Missing recorded submodule commit"))?;
+            let relative = crate::settings::editor_relative_directory(relative)
+                .map_err(|error| removal_error(path, &error.to_string()))?;
+            let mut module = path.to_path_buf();
+            for part in relative.components() {
+                module.push(part);
+                use std::os::windows::fs::MetadataExt;
+                match std::fs::symlink_metadata(&module) {
+                    Ok(metadata)
+                        if metadata.file_attributes()
+                            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                            != 0 =>
+                    {
+                        return Err(removal_error(
+                            &module,
+                            "Refusing a junction/symlink in a submodule path",
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(error) => return Err(removal_error(&module, &error.to_string())),
+                }
+            }
+            let module = path.join(relative);
+            if !module.join(".git").exists() {
+                match std::fs::read_dir(&module) {
+                    Ok(mut entries) => {
+                        if entries.next().is_some() {
+                            return Err(removal_error(
+                                &module,
+                                "Uninitialized submodule contains local files",
+                            ));
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(removal_error(&module, &error.to_string())),
+                }
+                continue;
+            }
+            self.check_removal(&module)?;
+            let ignored = self.git.run(
+                Some(&module),
+                [
+                    "ls-files",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                    "-z",
+                ],
+            )?;
+            if !ignored.is_empty() {
+                return Err(removal_error(
+                    &module,
+                    "Ignored local files would be lost; save or remove them explicitly",
+                ));
+            }
+            // A submodule's local object database/refs may be removed with the worktree.
+            // Protect detached commits, local branches, tags and stash not reachable
+            // from the recorded gitlink or a remote-tracking ref.
+            let unique = self.git.run(
+                Some(&module),
+                [
+                    "rev-list",
+                    "--max-count=1",
+                    "--all",
+                    "HEAD",
+                    "--not",
+                    commit,
+                    "--remotes",
+                ],
+            )?;
+            if !unique.trim().is_empty() {
+                return Err(removal_error(
+                    &module,
+                    "Local submodule commits would be lost; push or back them up before removal",
+                ));
+            }
+        }
+        Ok(has_submodules)
     }
 
     fn find(&self, path: &Path) -> Result<GitWorktree, GitError> {
@@ -154,6 +282,15 @@ impl WorktreeService {
                 stdout: String::new(),
                 stderr: format!("new worktree was not reported: {}", path.display()),
             })
+    }
+}
+
+fn removal_error(path: &Path, message: &str) -> GitError {
+    GitError {
+        command: "validate worktree removal".into(),
+        exit_code: None,
+        stdout: String::new(),
+        stderr: format!("{}: {message}", path.display()),
     }
 }
 
