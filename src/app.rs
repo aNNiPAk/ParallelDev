@@ -1230,15 +1230,22 @@ impl Workspace {
                 &relative_files,
             );
         };
-        if let Err(error) = WorktreeService::new(git).remove(&path) {
-            restore_links();
-            return Err(error.into());
-        }
+        let bundles = match WorktreeService::new(git).remove(&path) {
+            Ok(bundles) => bundles,
+            Err(error) => {
+                restore_links();
+                return Err(error.into());
+            }
+        };
         self.refresh()?;
-        self.info(format!(
-            "Removed worktree {}. The branch was kept.",
-            path.display()
-        ));
+        let mut message = format!("Removed worktree {}. The branch was kept.", path.display());
+        if let Some(bundle) = bundles.first() {
+            message.push_str(&format!(
+                " Submodule recovery bundles: {}",
+                bundle.parent().unwrap_or(bundle).display()
+            ));
+        }
+        self.info(message);
         Ok(())
     }
 

@@ -403,8 +403,15 @@ pub(super) fn run(executable: &Path, root: &Path) -> AnyResult<()> {
         Some(&nested),
         ["update-ref", "refs/heads/local-only", private_commit.trim()],
     )?;
-    if service.remove(&existing).is_ok() || !existing.is_dir() {
-        return Err("Removal discarded a local-only submodule branch".into());
+    git.run(Some(&nested), ["tag", "local-work", private_commit.trim()])?;
+    let error = service
+        .remove(&existing)
+        .expect_err("Local-only branch must block removal");
+    if !error.to_string().contains("refs/heads/local-only")
+        || !error.to_string().contains(private_commit.trim())
+        || !existing.is_dir()
+    {
+        return Err("Removal did not identify the local-only branch and commit".into());
     }
     git.run(Some(&nested), ["update-ref", "-d", "refs/heads/local-only"])?;
 
@@ -424,6 +431,58 @@ pub(super) fn run(executable: &Path, root: &Path) -> AnyResult<()> {
             removed.notice.text
         )
         .into());
+    }
+    if !removed.notice.text.contains("recovery bundles:") {
+        return Err("Tag recovery bundle location was not shown in the removal notice".into());
+    }
+
+    // A real fetched orphan tag must not be mistaken for an unpublished branch.
+    let source_tree = leaf.run(None, ["rev-parse", "HEAD^{tree}"])?;
+    let tag_commit = leaf.run(
+        None,
+        [
+            "commit-tree",
+            source_tree.trim(),
+            "-m",
+            "Historical release",
+        ],
+    )?;
+    leaf.run(None, ["tag", "historical-release", tag_commit.trim()])?;
+    let newer_nested = newer.join("Dependencies/Library/Nested");
+    git.run(
+        Some(&newer_nested),
+        [
+            "fetch",
+            &leaf_path.to_string_lossy(),
+            "refs/tags/historical-release:refs/tags/historical-release",
+        ],
+    )?;
+    git.run(
+        Some(&newer_nested),
+        ["update-ref", "refs/archive/history", tag_commit.trim()],
+    )?;
+    let bundles = service.remove(&newer)?;
+    if bundles.len() != 1 || newer.exists() {
+        return Err("Fetched tag/custom ref blocked clean removal or was not backed up".into());
+    }
+    let recovered_refs = root.join("Recovered submodule.git");
+    git.run(
+        None,
+        [
+            "clone",
+            "--mirror",
+            &bundles[0].to_string_lossy(),
+            &recovered_refs.to_string_lossy(),
+        ],
+    )?;
+    for reference in ["refs/tags/historical-release", "refs/archive/history"] {
+        if git
+            .run(Some(&recovered_refs), ["rev-parse", reference])?
+            .trim()
+            != tag_commit.trim()
+        {
+            return Err("Removed submodule tag/custom ref did not survive bundle recovery".into());
+        }
     }
     fs::write(linked_module.join("local.txt"), "uninitialized module data")?;
     if service.remove(&skipped).is_ok() || !linked_module.join("local.txt").is_file() {

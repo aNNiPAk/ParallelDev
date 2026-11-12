@@ -125,7 +125,7 @@ impl WorktreeService {
         self.find(path)
     }
 
-    pub fn remove(&self, path: &Path) -> Result<(), GitError> {
+    pub fn remove(&self, path: &Path) -> Result<Vec<PathBuf>, GitError> {
         let worktrees = self.git.worktrees()?;
         if worktrees
             .first()
@@ -148,7 +148,9 @@ impl WorktreeService {
                 "Unlock this worktree before removing it",
             ));
         }
-        let has_submodules = self.check_removal(path)?;
+        let mut recovery = Vec::new();
+        let has_submodules = self.check_removal(path, &mut recovery)?;
+        let bundles = self.back_up_submodule_refs(&recovery)?;
         let path_text = path.to_string_lossy().into_owned();
         if has_submodules {
             // Git 2.24 refuses even clean initialized submodules without --force.
@@ -158,10 +160,10 @@ impl WorktreeService {
         } else {
             self.git.run(None, ["worktree", "remove", &path_text])?;
         }
-        Ok(())
+        Ok(bundles)
     }
 
-    fn check_removal(&self, path: &Path) -> Result<bool, GitError> {
+    fn check_removal(&self, path: &Path, recovery: &mut Vec<PathBuf>) -> Result<bool, GitError> {
         let status = self.git.run(
             Some(path),
             [
@@ -229,7 +231,7 @@ impl WorktreeService {
                 }
                 continue;
             }
-            self.check_removal(&module)?;
+            self.check_removal(&module, recovery)?;
             let ignored = self.git.run(
                 Some(&module),
                 [
@@ -246,9 +248,41 @@ impl WorktreeService {
                     "Ignored local files would be lost; save or remove them explicitly",
                 ));
             }
-            // A submodule's local object database/refs may be removed with the worktree.
-            // Protect detached commits, local branches, tags and stash not reachable
-            // from the recorded gitlink or a remote-tracking ref.
+            // --all also includes fetched tags with unrelated history. They are not
+            // evidence of local work. Check actionable local refs independently.
+            let refs = self.git.run(
+                Some(&module),
+                [
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    "refs/heads/",
+                    "refs/stash",
+                ],
+            )?;
+            for reference in std::iter::once("HEAD").chain(refs.lines()) {
+                let unique = self.git.run(
+                    Some(&module),
+                    [
+                        "rev-list",
+                        "--max-count=1",
+                        reference,
+                        "--not",
+                        commit,
+                        "--remotes",
+                    ],
+                )?;
+                if !unique.trim().is_empty() {
+                    return Err(removal_error(
+                        &module,
+                        &format!(
+                            "Submodule {reference} contains commit {} not reachable from the recorded version or remote-tracking refs; push or back it up before removal",
+                            unique.trim()
+                        ),
+                    ));
+                }
+            }
+            // Preserve tag-only/custom-ref history rather than guessing whether
+            // it was fetched or authored locally. The bundle must verify first.
             let unique = self.git.run(
                 Some(&module),
                 [
@@ -262,13 +296,77 @@ impl WorktreeService {
                 ],
             )?;
             if !unique.trim().is_empty() {
-                return Err(removal_error(
-                    &module,
-                    "Local submodule commits would be lost; push or back them up before removal",
-                ));
+                recovery.push(module);
             }
         }
         Ok(has_submodules)
+    }
+
+    fn back_up_submodule_refs(&self, modules: &[PathBuf]) -> Result<Vec<PathBuf>, GitError> {
+        if modules.is_empty() {
+            return Ok(Vec::new());
+        }
+        let local = std::env::var_os("LOCALAPPDATA").ok_or_else(|| {
+            removal_error(
+                &modules[0],
+                "LOCALAPPDATA is required for submodule recovery bundles",
+            )
+        })?;
+        let root = PathBuf::from(local).join("ParallelDev/RemovalBackups");
+        std::fs::create_dir_all(&root).map_err(|error| removal_error(&root, &error.to_string()))?;
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| removal_error(&root, &error.to_string()))?
+            .as_nanos();
+        let directory = root.join(format!("{timestamp}-{}-{id}", std::process::id()));
+        std::fs::create_dir(&directory)
+            .map_err(|error| removal_error(&directory, &error.to_string()))?;
+        let mut bundles = Vec::new();
+        for (index, module) in modules.iter().enumerate() {
+            let bundle = directory.join(format!("submodule-{index}.bundle"));
+            self.git.run(
+                Some(module),
+                [
+                    std::ffi::OsStr::new("bundle"),
+                    std::ffi::OsStr::new("create"),
+                    bundle.as_os_str(),
+                    std::ffi::OsStr::new("--all"),
+                    std::ffi::OsStr::new("HEAD"),
+                ],
+            )?;
+            self.git.run(
+                Some(module),
+                [
+                    std::ffi::OsStr::new("bundle"),
+                    std::ffi::OsStr::new("verify"),
+                    bundle.as_os_str(),
+                ],
+            )?;
+            let instructions = format!(
+                "Original submodule: {}\nRecovery bundle: {}\nRestore into a NEW directory (do not overwrite a checkout):\ngit clone --mirror \"{}\" \"<new-recovery-directory>\"\nThis full bundle contains all refs and HEAD. No automatic deletion.\n",
+                module.display(),
+                bundle.display(),
+                bundle.display()
+            );
+            std::fs::write(
+                directory.join(format!("submodule-{index}.txt")),
+                instructions,
+            )
+            .map_err(|error| removal_error(&bundle, &error.to_string()))?;
+            crate::logging::write(
+                "Information",
+                "Git",
+                format!(
+                    "Submodule refs backed up: {} -> {}",
+                    module.display(),
+                    bundle.display()
+                ),
+            );
+            bundles.push(bundle);
+        }
+        Ok(bundles)
     }
 
     fn find(&self, path: &Path) -> Result<GitWorktree, GitError> {
