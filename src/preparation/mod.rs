@@ -1,4 +1,5 @@
 mod files;
+mod metadata;
 mod runner;
 
 pub use runner::{PreparationEvent, PreparationRequest, busy, fetch, inspect, run};
@@ -57,6 +58,7 @@ impl Default for FileRule {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct PreparationCommand {
+    pub generates_metadata: bool,
     pub name: String,
     pub command: String,
     pub arguments: String,
@@ -68,6 +70,7 @@ impl Default for PreparationCommand {
     fn default() -> Self {
         Self {
             name: "New command".into(),
+            generates_metadata: false,
             command: String::new(),
             arguments: String::new(),
             working_directory: String::new(),
@@ -79,6 +82,7 @@ impl Default for PreparationCommand {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct PreparationProfile {
+    pub metadata_zip: String,
     pub enabled: bool,
     pub dependencies_repository: PathBuf,
     pub version_file: String,
@@ -90,6 +94,7 @@ impl Default for PreparationProfile {
         Self {
             enabled: false,
             dependencies_repository: PathBuf::new(),
+            metadata_zip: String::new(),
             version_file: "Build/deps.ver".into(),
             rules: Vec::new(),
             commands: Vec::new(),
@@ -193,6 +198,14 @@ impl PreparationProfile {
             return Err("Select the dependencies repository before enabling this profile".into());
         }
         let shared = shared.collect::<Vec<_>>();
+        if !self.metadata_zip.is_empty() {
+            if self.metadata_zip != "local" && !self.metadata_zip.contains("{commit}") {
+                return Err("Metadata ZIP location must contain {commit}".into());
+            }
+            if metadata::ROOTS.iter().any(|root| shared.iter().any(|p| overlap(root, p))) {
+                return Err("Metadata output overlaps an existing shared path".into());
+            }
+        }
         for rule in self.rules.iter().filter(|r| r.enabled) {
             relative(&rule.from)?;
             relative(&rule.to)?;

@@ -8,6 +8,7 @@ pub struct PreparationSettings {
     repository: PathBuf,
     deps: Entity<InputState>,
     version: Entity<InputState>,
+    metadata_zip: Entity<InputState>,
     rules: Vec<FileRule>,
     commands: Vec<PreparationCommand>,
 }
@@ -26,6 +27,7 @@ impl PreparationSettings {
                 cx,
             ),
             version: input(profile.version_file, window, cx),
+            metadata_zip: input(profile.metadata_zip, window, cx),
             rules: profile.rules,
             commands: profile.commands,
         }
@@ -35,6 +37,7 @@ impl PreparationSettings {
             enabled: self.enabled,
             dependencies_repository: PathBuf::from(value(&self.deps, cx).trim()),
             version_file: value(&self.version, cx),
+            metadata_zip: value(&self.metadata_zip, cx).trim().to_owned(),
             rules: self.rules.clone(),
             commands: self.commands.clone(),
         };
@@ -150,6 +153,7 @@ impl Render for PreparationSettings {
             .child(Checkbox::new("prep-enabled").label("Enable project preparation").checked(self.enabled).on_click(cx.listener(|view, checked, _, cx| { view.enabled = *checked; cx.notify(); })))
             .child(v_form().child(field().label("Dependencies repository (optional for file-only profiles)").child(path_input(&self.deps, true, "prep-deps")))
                 .child(field().label("Version file inside each environment").child(relative_input(&self.version, self.repository.clone(), "prep-version"))))
+            .child(v_form().child(field().label("Metadata ZIP (optional)").description("Use local for cache only, or an HTTPS URL / absolute path containing {commit}").child(Input::new(&self.metadata_zip))))
             .child(h_flex().gap_2()
                 .child(Button::new("prep-template-company").label("Use company-dev example…").on_click(cx.listener(|view, _, window, cx| view.template(true, window, cx))))
                 .child(Button::new("prep-template").label("Fill from worktree-tools example…").on_click(cx.listener(|view, _, window, cx| view.template(false, window, cx)))))
@@ -484,8 +488,9 @@ impl CommandEditor {
     }
 }
 impl Render for CommandEditor {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_form()
+            .child(field().child(Checkbox::new("generates-metadata").label("Skip when metadata ZIP was restored").checked(self.original.generates_metadata).on_click(cx.listener(|view, checked, _, cx| { view.original.generates_metadata = *checked; cx.notify(); }))))
             .child(field().label("Name").child(Input::new(&self.name)))
             .child(
                 field()

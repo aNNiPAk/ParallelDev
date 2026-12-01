@@ -46,6 +46,8 @@ The UI sends commands to the framework-independent workspace worker in `src/app.
 
 ## Project preparation
 
+The optional **Metadata ZIP** field accepts an absolute local/UNC path or HTTPS URL with a `{commit}` placeholder, e.g. `\\build-server\artifacts\{commit}\metadata.zip`. For a clean checkout, preparation first checks the shared local cache for the repository, preparation profile and commit. It imports only `Client/pg/ts/**/*.d.ts` and files under `Server/Metadata/Pas`. In each applicable generator command, select **Skip when metadata ZIP was restored**. If retrieval fails, enabled generators run in order. When all marked generators are required and succeed on a clean input checkout, their outputs can populate the cache. Local changes at preparation start require generation. ZIP import uses the existing replacement confirmation and backup workflow.
+
 Settings → Preparation configures an optional project profile. Existing settings keep preparation disabled. Enable it after selecting your dependencies repository and reviewing the file rules and commands. New Environment and Quick Fix then offer a checked **Prepare environment** option. Existing environments can be prepared from More → Prepare / repeat preparation.
 
 Preparation initializes submodules, reads `Build/deps.ver` from the selected environment (`vMajor.Minor.Patch`), resolves the exact dependency tag commit, and creates a temporary detached dependencies worktree under `%LOCALAPPDATA%\ParallelDev\DependencyWorktrees`. It copies libraries before removing that checkout through Git. The source dependencies checkout, its HEAD, and local changes are preserved. **Fetch dependency tags** is an explicit menu action; preparation does not fetch automatically.
