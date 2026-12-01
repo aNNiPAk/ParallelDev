@@ -40,12 +40,13 @@ fn extract(reader: fs::File, destination: &Path) -> PrepResult<()> {
 }
 
 fn cache_dir(profile: &PreparationProfile, repo: &Path, state: &Path) -> PrepResult<PathBuf> {
-    let dir = state
-        .join("MetadataCache")
-        .join(id(&repo.canonicalize()?))
-        .join(profile_hash(profile));
+    let root = state.join("MetadataCache").join(id(&repo.canonicalize()?));
+    let profile_id = profile_hash(profile);
+    let dir = if profile.metadata_zip == "gitlab" {
+        root.join(hash(format!("{profile_id}:{}", gitlab::namespace(repo)?).as_bytes()))
+    } else {root.join(profile_id)};
     fs::create_dir_all(&dir)?;
-    Ok(dir)
+    Ok(dir.canonicalize()?)
 }
 
 pub fn save_generated(
@@ -115,7 +116,9 @@ pub fn restore(
     }
     let location = profile.metadata_zip.replace("{commit}", head);
     let mut download = tempfile::NamedTempFile::new_in(&dir)?;
-    if location.starts_with("https://") {
+    if location == "gitlab" {
+        gitlab::download(repo, head, download.as_file_mut())?;
+    } else if location.starts_with("https://") {
         let curl = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Missing SystemRoot")?)
             .join("System32/curl.exe");
         let status = std::process::Command::new(curl)

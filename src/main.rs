@@ -4,15 +4,9 @@ mod action_state;
 mod actions;
 mod app;
 mod editor_profile;
-mod environment;
-mod git;
-mod logging;
-mod model;
-mod preparation;
-mod settings;
+use parallel_dev::{environment, git, logging, model, preparation, settings, win};
 mod ui;
 mod verification;
-mod win;
 
 fn main() {
     if let Err(error) = logging::initialize() {

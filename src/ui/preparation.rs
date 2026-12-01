@@ -153,7 +153,7 @@ impl Render for PreparationSettings {
             .child(Checkbox::new("prep-enabled").label("Enable project preparation").checked(self.enabled).on_click(cx.listener(|view, checked, _, cx| { view.enabled = *checked; cx.notify(); })))
             .child(v_form().child(field().label("Dependencies repository (optional for file-only profiles)").child(path_input(&self.deps, true, "prep-deps")))
                 .child(field().label("Version file inside each environment").child(relative_input(&self.version, self.repository.clone(), "prep-version"))))
-            .child(v_form().child(field().label("Metadata ZIP (optional)").description("Use local for cache only, or an HTTPS URL / absolute path containing {commit}").child(Input::new(&self.metadata_zip))))
+            .child(v_form().child(field().label("Metadata ZIP (optional)").description("Use gitlab for the configured GitLab job, local for cache only, or a ZIP location containing {commit}").child(Input::new(&self.metadata_zip))))
             .child(h_flex().gap_2()
                 .child(Button::new("prep-template-company").label("Use company-dev example…").on_click(cx.listener(|view, _, window, cx| view.template(true, window, cx))))
                 .child(Button::new("prep-template").label("Fill from worktree-tools example…").on_click(cx.listener(|view, _, window, cx| view.template(false, window, cx)))))

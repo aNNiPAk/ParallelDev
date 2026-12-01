@@ -54,5 +54,6 @@ try {
         $artifactRoot = Join-Path $workspaceRoot 'artifacts\rust'
         New-Item -ItemType Directory -Force -Path $artifactRoot | Out-Null
         Copy-Item -LiteralPath 'target\x86_64-pc-windows-msvc\release\parallel-dev.exe' -Destination (Join-Path $artifactRoot 'ParallelDev.exe') -Force
+        Copy-Item -LiteralPath 'target\x86_64-pc-windows-msvc\release\parallel-dev-cache.exe' -Destination $artifactRoot -Force
     }
 } finally { Pop-Location }

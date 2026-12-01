@@ -1,5 +1,7 @@
 mod files;
 mod metadata;
+pub mod cache_cli;
+mod gitlab;
 mod runner;
 
 pub use runner::{PreparationEvent, PreparationRequest, busy, fetch, inspect, run};
@@ -199,7 +201,7 @@ impl PreparationProfile {
         }
         let shared = shared.collect::<Vec<_>>();
         if !self.metadata_zip.is_empty() {
-            if self.metadata_zip != "local" && !self.metadata_zip.contains("{commit}") {
+            if !matches!(self.metadata_zip.as_str(), "local" | "gitlab") && !self.metadata_zip.contains("{commit}") {
                 return Err("Metadata ZIP location must contain {commit}".into());
             }
             if metadata::ROOTS.iter().any(|root| shared.iter().any(|p| overlap(root, p))) {

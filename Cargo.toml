@@ -1,5 +1,6 @@
 [package]
 name = "parallel-dev"
+default-run = "parallel-dev"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.98"
@@ -7,7 +8,10 @@ rust-version = "1.98"
 [dependencies]
 gpui-kit = "=0.7.1"
 junction = { version = "2.0.0", default-features = false }
+keyring = { version = "3", features = ["windows-native"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
 rfd = { version = "0.17.2", default-features = false, features = ["common-controls-v6"] }
+rpassword = "7.5.5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.10.9"

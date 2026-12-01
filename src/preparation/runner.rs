@@ -412,16 +412,20 @@ pub fn run(request: PreparationRequest, sender: Sender<PreparationEvent>) -> Pre
         if !profile.metadata_zip.is_empty() {
             let stage = tempfile::tempdir()?;
             let fallback = profile.commands.iter().any(|c| c.enabled && c.generates_metadata);
-            let available = execution.step("Locate metadata ZIP", !fallback, |execution, log| {
+            let available = execution.step("Locate metadata ZIP", !fallback || profile.metadata_zip == "gitlab", |execution, log| {
                 if !metadata_inputs_clean {
+                    if fallback && profile.metadata_zip == "gitlab" {return Ok((false, vec!["Local changes require metadata generation".into()], None));}
                     return Err("Worktree has local changes; metadata requires local generation".into());
                 }
                 cache_generation = fallback && profile.commands.iter().filter(|c| c.enabled && c.generates_metadata).all(|c| c.required);
-                let message = metadata::restore(&profile, &execution.record.head, &request.settings.repository_path, &request.state_root, stage.path())?;
+                let message = match metadata::restore(&profile, &execution.record.head, &request.settings.repository_path, &request.state_root, stage.path()) {
+                    Err(e) if fallback && e.is::<gitlab::Miss>() => { fs::write(log,e.to_string())?; return Ok((false,Vec::new(),None)); },
+                    other => other?,
+                };
                 fs::write(log, message)?;
-                Ok(((), Vec::new(), None))
+                Ok((true, Vec::new(), None))
             })?;
-            if available.is_some() {
+            if available == Some(true) {
                 for root in metadata::ROOTS {
                     execution.step(&format!("Restore {root}"), true, |execution, _| {
                         let warnings = files::PlacementContext {

@@ -1,4 +1,5 @@
 **/bin/
+!/src/bin/
 **/obj/
 .vs/
 *.user

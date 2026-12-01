@@ -46,6 +46,20 @@ The UI sends commands to the framework-independent workspace worker in `src/app.
 
 ## Project preparation
 
+### GitLab metadata cache
+
+Run the console utility in the primary checkout or any of its worktrees:
+
+```powershell
+parallel-dev-cache configure --server https://gitlab.example.org --project 42 --job metadata
+parallel-dev-cache restore --worktree .
+parallel-dev-cache save --worktree .
+```
+
+`configure` prompts for a GitLab access token with read API access and stores it in Windows Credential Manager. For CI, supply it via `PARALLELDEV_GITLAB_TOKEN`. Server, numeric project ID and job name are saved per repository. Set **Settings → Preparation → Metadata ZIP** to `gitlab` to use the same backend in ParallelDev. Mark the matching generator commands **Skip when metadata ZIP was restored**.
+
+Restore checks the local cache first, then successful pipelines at the worktree's exact commit, and selects the configured job's artifact ZIP. Standalone restore preserves differing existing files. Run `save` after successful generation. Exit codes are 0 for success, 2 for no matching artifact, and 1 for errors including authentication or conflicting output. Only a missing artifact triggers configured fallback generation for a clean checkout in GitLab mode.
+
 The optional **Metadata ZIP** field accepts an absolute local/UNC path or HTTPS URL with a `{commit}` placeholder, e.g. `\\build-server\artifacts\{commit}\metadata.zip`. For a clean checkout, preparation first checks the shared local cache for the repository, preparation profile and commit. It imports only `Client/pg/ts/**/*.d.ts` and files under `Server/Metadata/Pas`. In each applicable generator command, select **Skip when metadata ZIP was restored**. If retrieval fails, enabled generators run in order. When all marked generators are required and succeed on a clean input checkout, their outputs can populate the cache. Local changes at preparation start require generation. ZIP import uses the existing replacement confirmation and backup workflow.
 
 Settings → Preparation configures an optional project profile. Existing settings keep preparation disabled. Enable it after selecting your dependencies repository and reviewing the file rules and commands. New Environment and Quick Fix then offer a checked **Prepare environment** option. Existing environments can be prepared from More → Prepare / repeat preparation.
