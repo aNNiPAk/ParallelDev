@@ -41,9 +41,9 @@ impl PreparationSettings {
         profile.validate(std::iter::empty())?;
         Ok(Some(profile))
     }
-    fn template(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn template(&self, company_dev: bool, window: &mut Window, cx: &mut Context<Self>) {
         let weak = cx.entity().downgrade();
-        let profile = PreparationProfile::template();
+        let profile = PreparationProfile::template_for(company_dev);
         let description = format!(
             "Replace the current rules and commands with this editable example?\n\n{}\n\nCommands (initially disabled):\n{}\n\nChoose your dependencies repository afterwards. Shared packages/cef junctions are disabled. Bash/npm executables must be configured explicitly.",
             profile
@@ -64,7 +64,7 @@ impl PreparationSettings {
             let profile = profile.clone();
             dialog
                 .confirm()
-                .title("worktree-tools template preview")
+                .title(if company_dev { "company-dev template preview" } else { "worktree-tools template preview" })
                 .description(description.clone())
                 .show_cancel(true)
                 .on_ok(move |_, _, cx| {
@@ -150,7 +150,9 @@ impl Render for PreparationSettings {
             .child(Checkbox::new("prep-enabled").label("Enable project preparation").checked(self.enabled).on_click(cx.listener(|view, checked, _, cx| { view.enabled = *checked; cx.notify(); })))
             .child(v_form().child(field().label("Dependencies repository (optional for file-only profiles)").child(path_input(&self.deps, true, "prep-deps")))
                 .child(field().label("Version file inside each environment").child(relative_input(&self.version, self.repository.clone(), "prep-version"))))
-            .child(Button::new("prep-template").label("Fill from worktree-tools example…").on_click(cx.listener(|view, _, window, cx| view.template(window, cx))))
+            .child(h_flex().gap_2()
+                .child(Button::new("prep-template-company").label("Use company-dev example…").on_click(cx.listener(|view, _, window, cx| view.template(true, window, cx))))
+                .child(Button::new("prep-template").label("Fill from worktree-tools example…").on_click(cx.listener(|view, _, window, cx| view.template(false, window, cx)))))
             .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Rules and commands run in the order shown. Fetch tags is explicit in the environment menu. Commands must use paths relative to the environment; the configured virtual drive is applied at launch."))
             .child(h_flex().justify_between().child("File rules").child(Button::new("prep-add-rule").small().label("Add rule").on_click(cx.listener(|view, _, window, cx| view.edit_rule(None, window, cx)))));
         for (i, rule) in self.rules.iter().enumerate() {

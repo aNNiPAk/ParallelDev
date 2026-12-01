@@ -333,12 +333,29 @@ pub fn run(request: PreparationRequest, sender: Sender<PreparationEvent>) -> Pre
                         std::ffi::OsStr::new("worktree"),
                         std::ffi::OsStr::new("add"),
                         std::ffi::OsStr::new("--detach"),
+                        std::ffi::OsStr::new("--no-checkout"),
                         path.as_os_str(),
                         std::ffi::OsStr::new(&execution.record.dependencies_commit),
                     ],
                 )?;
-                dependency_checkout = Some(path);
-                fs::write(log, output)?;
+                dependency_checkout = Some(path.clone());
+                // Load the private index (including .gitattributes for checkout
+                // filters) without creating unrelated files on disk.
+                dependency_git.run(Some(&path), ["read-tree", "HEAD"])?;
+                let mut detail = output;
+                let mut sources = std::collections::BTreeSet::new();
+                for rule in profile.rules.iter().filter(|r| r.enabled && r.source == Source::Dependencies) {
+                    sources.insert(relative(&rule.from)?.to_string_lossy().replace('\\', "/"));
+                }
+                for source in sources {
+                    // A missing path is handled by its rule (required vs optional).
+                    let entry = dependency_git.run(Some(&path), ["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", &source])?;
+                    if !entry.is_empty() {
+                        dependency_git.run(Some(&path), ["--literal-pathspecs", "checkout", "HEAD", "--", &source])?;
+                        detail.push_str(&format!("\nMaterialized: {source}"));
+                    }
+                }
+                fs::write(log, detail)?;
                 Ok(((), Vec::new(), None))
             })?;
         }
@@ -380,6 +397,8 @@ pub fn run(request: PreparationRequest, sender: Sender<PreparationEvent>) -> Pre
                 [
                     std::ffi::OsStr::new("worktree"),
                     std::ffi::OsStr::new("remove"),
+                    // Only the private staging worktree: unrelated files are absent by design.
+                    std::ffi::OsStr::new("--force"),
                     path.as_os_str(),
                 ],
             )?;
@@ -465,6 +484,7 @@ pub fn run(request: PreparationRequest, sender: Sender<PreparationEvent>) -> Pre
                 [
                     std::ffi::OsStr::new("worktree"),
                     std::ffi::OsStr::new("remove"),
+                    std::ffi::OsStr::new("--force"),
                     path.as_os_str(),
                 ],
             )?;

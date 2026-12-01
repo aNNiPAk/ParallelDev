@@ -97,7 +97,7 @@ impl Default for PreparationProfile {
     }
 }
 impl PreparationProfile {
-    pub fn template() -> Self {
+    pub fn template_for(company_dev: bool) -> Self {
         let mut profile = Self::default();
         for (from, to) in [
             ("win/libs/Libs-x64", "Server/Bin"),
@@ -114,7 +114,12 @@ impl PreparationProfile {
                 ..Default::default()
             });
         }
-        for to in ["Embedded/Bin", "App/Server/Bin", "App/Bin"] {
+        let targets: &[&str] = if company_dev {
+            &["Embedded/Bin", "Company/Server/Bin", "Company/Bin", "Share/Libraries/rpc/Gen/RpcCodeGen"]
+        } else {
+            &["Embedded/Bin", "App/Server/Bin", "App/Bin"]
+        };
+        for &to in targets {
             profile.rules.push(FileRule {
                 name: format!("Runtime → {to}"),
                 source: Source::Environment,
@@ -130,7 +135,7 @@ impl PreparationProfile {
             "MEMORY.md",
             "Client/MEMORY.md",
             "Docs/How to add new Viewer.md",
-        ] {
+        ].into_iter().filter(|_| !company_dev) {
             profile.rules.push(FileRule {
                 name: format!("Copy {path}"),
                 from: path.into(),
@@ -424,7 +429,11 @@ mod tests {
     fn preparation_settings_and_template_are_opt_in() {
         let settings: crate::model::AppSettings = serde_json::from_str("{}").unwrap();
         assert!(settings.preparation.is_none());
-        let profile = PreparationProfile::template();
+        let company = PreparationProfile::template_for(true);
+        company.validate(std::iter::empty()).unwrap();
+        assert_eq!(company.rules.len(), 11);
+        assert!(company.rules.iter().any(|r| r.enabled && r.mode == Placement::Hardlink && r.to == "Share/Libraries/rpc/Gen/RpcCodeGen"));
+        let profile = PreparationProfile::template_for(false);
         assert_eq!(profile.rules.len(), 14);
         assert_eq!(profile.commands.len(), 4);
         assert!(
@@ -460,7 +469,7 @@ mod tests {
         ] {
             assert!(relative(path).is_err(), "{path}");
         }
-        let profile = PreparationProfile::template();
+        let profile = PreparationProfile::template_for(false);
         assert!(profile.validate(std::iter::once("Server".into())).is_err());
     }
 }

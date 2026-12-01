@@ -58,6 +58,10 @@ pub fn run_fixture(executable: &Path, root: &Path, commands: bool) -> PrepResult
         repo.run(None, ["config", "user.name", "Preparation fixture"])?;
         repo.run(None, ["config", "user.email", "fixture@example.invalid"])?;
     }
+    // A full dependency checkout would fail: the unrelated SDK needs a filter
+    // unavailable on this machine. Preparing the selected libraries must work.
+    write(&dependencies, ".gitattributes", "unused.sdk filter=missing-sdk\n")?;
+    write(&dependencies, "unused.sdk", "not part of the profile")?;
     for (tag, content) in [("v1.0.0", "library one"), ("v2.0.0", "library two")] {
         write(&dependencies, "win/libs/Libs-x64/sample.dll", content)?;
         write(&dependencies, "linux/libs/libsample.so.1", content)?;
@@ -65,6 +69,9 @@ pub fn run_fixture(executable: &Path, root: &Path, commands: bool) -> PrepResult
         deps.run(None, ["commit", "-m", tag])?;
         deps.run(None, ["tag", tag])?;
     }
+    deps.run(None, ["config", "filter.missing-sdk.clean", "cat"])?;
+    deps.run(None, ["config", "filter.missing-sdk.smudge", "false"])?;
+    deps.run(None, ["config", "filter.missing-sdk.required", "true"])?;
     write(&primary, "Build/deps.ver", "v1.0.0\n")?;
     write(&primary, "Server/main.txt", "backend source")?;
     write(
