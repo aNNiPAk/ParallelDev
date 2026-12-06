@@ -37,6 +37,8 @@ artifacts\rust\parallel-dev-cache.exe
 
 GitHub Actions runs formatting checks, tests, Clippy, and a Windows x64 release build. Both executables are available together in the workflow run artifacts. Run the isolation self-test separately on a local Windows machine.
 
+Pushing a version tag (for example, `v1.0.0`) publishes both executables to GitHub Releases after the Windows checks pass.
+
 ## UI
 
 The GPUI main window uses a compact single-repository dashboard. Environment cards use the library's GroupBox container and Tag status components. Buttons, dropdown menus, tooltips, inputs, selects, checkboxes, tabs, dialogs, forms and notifications all come from GPUI Kit. Quick Fix and Settings use the library's dialog surface; settings are split into Workspace, Applications, Actions and Shared paths tabs.
