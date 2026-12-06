@@ -1,7 +1,7 @@
-mod files;
-mod metadata;
 pub mod cache_cli;
+mod files;
 mod gitlab;
+mod metadata;
 mod runner;
 
 pub use runner::{PreparationEvent, PreparationRequest, busy, fetch, inspect, run};
@@ -122,7 +122,12 @@ impl PreparationProfile {
             });
         }
         let targets: &[&str] = if company_dev {
-            &["Embedded/Bin", "Company/Server/Bin", "Company/Bin", "Share/Libraries/rpc/Gen/RpcCodeGen"]
+            &[
+                "Embedded/Bin",
+                "Company/Server/Bin",
+                "Company/Bin",
+                "Share/Libraries/rpc/Gen/RpcCodeGen",
+            ]
         } else {
             &["Embedded/Bin", "App/Server/Bin", "App/Bin"]
         };
@@ -142,7 +147,10 @@ impl PreparationProfile {
             "MEMORY.md",
             "Client/MEMORY.md",
             "Docs/How to add new Viewer.md",
-        ].into_iter().filter(|_| !company_dev) {
+        ]
+        .into_iter()
+        .filter(|_| !company_dev)
+        {
             profile.rules.push(FileRule {
                 name: format!("Copy {path}"),
                 from: path.into(),
@@ -201,10 +209,15 @@ impl PreparationProfile {
         }
         let shared = shared.collect::<Vec<_>>();
         if !self.metadata_zip.is_empty() {
-            if !matches!(self.metadata_zip.as_str(), "local" | "gitlab") && !self.metadata_zip.contains("{commit}") {
+            if !matches!(self.metadata_zip.as_str(), "local" | "gitlab")
+                && !self.metadata_zip.contains("{commit}")
+            {
                 return Err("Metadata ZIP location must contain {commit}".into());
             }
-            if metadata::ROOTS.iter().any(|root| shared.iter().any(|p| overlap(root, p))) {
+            if metadata::ROOTS
+                .iter()
+                .any(|root| shared.iter().any(|p| overlap(root, p)))
+            {
                 return Err("Metadata output overlaps an existing shared path".into());
             }
         }
@@ -447,7 +460,9 @@ mod tests {
         let company = PreparationProfile::template_for(true);
         company.validate(std::iter::empty()).unwrap();
         assert_eq!(company.rules.len(), 11);
-        assert!(company.rules.iter().any(|r| r.enabled && r.mode == Placement::Hardlink && r.to == "Share/Libraries/rpc/Gen/RpcCodeGen"));
+        assert!(company.rules.iter().any(|r| r.enabled
+            && r.mode == Placement::Hardlink
+            && r.to == "Share/Libraries/rpc/Gen/RpcCodeGen"));
         let profile = PreparationProfile::template_for(false);
         assert_eq!(profile.rules.len(), 14);
         assert_eq!(profile.commands.len(), 4);

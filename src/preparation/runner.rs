@@ -304,9 +304,19 @@ pub fn run(request: PreparationRequest, sender: Sender<PreparationEvent>) -> Pre
             fs::write(log, state.description())?;
             Ok(((), Vec::new(), None))
         })?;
-        let metadata_inputs_clean = profile.metadata_zip.is_empty() || git
-            .run(None, ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"])?
-            .trim().is_empty();
+        let metadata_inputs_clean = profile.metadata_zip.is_empty()
+            || git
+                .run(
+                    None,
+                    [
+                        "status",
+                        "--porcelain",
+                        "--untracked-files=normal",
+                        "--ignore-submodules=none",
+                    ],
+                )?
+                .trim()
+                .is_empty();
         if !profile.dependencies_repository.as_os_str().is_empty() {
             execution.step("Dependency version", true, |execution, log| {
                 let version = read_version(&profile, &request.worktree)?;
@@ -347,14 +357,31 @@ pub fn run(request: PreparationRequest, sender: Sender<PreparationEvent>) -> Pre
                 dependency_git.run(Some(&path), ["read-tree", "HEAD"])?;
                 let mut detail = output;
                 let mut sources = std::collections::BTreeSet::new();
-                for rule in profile.rules.iter().filter(|r| r.enabled && r.source == Source::Dependencies) {
+                for rule in profile
+                    .rules
+                    .iter()
+                    .filter(|r| r.enabled && r.source == Source::Dependencies)
+                {
                     sources.insert(relative(&rule.from)?.to_string_lossy().replace('\\', "/"));
                 }
                 for source in sources {
                     // A missing path is handled by its rule (required vs optional).
-                    let entry = dependency_git.run(Some(&path), ["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", &source])?;
+                    let entry = dependency_git.run(
+                        Some(&path),
+                        [
+                            "--literal-pathspecs",
+                            "ls-tree",
+                            "-z",
+                            "HEAD",
+                            "--",
+                            &source,
+                        ],
+                    )?;
                     if !entry.is_empty() {
-                        dependency_git.run(Some(&path), ["--literal-pathspecs", "checkout", "HEAD", "--", &source])?;
+                        dependency_git.run(
+                            Some(&path),
+                            ["--literal-pathspecs", "checkout", "HEAD", "--", &source],
+                        )?;
                         detail.push_str(&format!("\nMaterialized: {source}"));
                     }
                 }
@@ -411,37 +438,82 @@ pub fn run(request: PreparationRequest, sender: Sender<PreparationEvent>) -> Pre
         let mut cache_generation = false;
         if !profile.metadata_zip.is_empty() {
             let stage = tempfile::tempdir()?;
-            let fallback = profile.commands.iter().any(|c| c.enabled && c.generates_metadata);
-            let available = execution.step("Locate metadata ZIP", !fallback || profile.metadata_zip == "gitlab", |execution, log| {
-                if !metadata_inputs_clean {
-                    if fallback && profile.metadata_zip == "gitlab" {return Ok((false, vec!["Local changes require metadata generation".into()], None));}
-                    return Err("Worktree has local changes; metadata requires local generation".into());
-                }
-                cache_generation = fallback && profile.commands.iter().filter(|c| c.enabled && c.generates_metadata).all(|c| c.required);
-                let message = match metadata::restore(&profile, &execution.record.head, &request.settings.repository_path, &request.state_root, stage.path()) {
-                    Err(e) if fallback && e.is::<gitlab::Miss>() => { fs::write(log,e.to_string())?; return Ok((false,Vec::new(),None)); },
-                    other => other?,
-                };
-                fs::write(log, message)?;
-                Ok((true, Vec::new(), None))
-            })?;
+            let fallback = profile
+                .commands
+                .iter()
+                .any(|c| c.enabled && c.generates_metadata);
+            let available = execution.step(
+                "Locate metadata ZIP",
+                !fallback || profile.metadata_zip == "gitlab",
+                |execution, log| {
+                    if !metadata_inputs_clean {
+                        if fallback && profile.metadata_zip == "gitlab" {
+                            return Ok((
+                                false,
+                                vec!["Local changes require metadata generation".into()],
+                                None,
+                            ));
+                        }
+                        return Err(
+                            "Worktree has local changes; metadata requires local generation".into(),
+                        );
+                    }
+                    cache_generation = fallback
+                        && profile
+                            .commands
+                            .iter()
+                            .filter(|c| c.enabled && c.generates_metadata)
+                            .all(|c| c.required);
+                    let message = match metadata::restore(
+                        &profile,
+                        &execution.record.head,
+                        &request.settings.repository_path,
+                        &request.state_root,
+                        stage.path(),
+                    ) {
+                        Err(e) if fallback && e.is::<gitlab::Miss>() => {
+                            fs::write(log, e.to_string())?;
+                            return Ok((false, Vec::new(), None));
+                        }
+                        other => other?,
+                    };
+                    fs::write(log, message)?;
+                    Ok((true, Vec::new(), None))
+                },
+            )?;
             if available == Some(true) {
                 for root in metadata::ROOTS {
                     execution.step(&format!("Restore {root}"), true, |execution, _| {
                         let warnings = files::PlacementContext {
-                            worktree: &request.worktree, primary: &request.settings.repository_path,
-                            dependencies: Some(stage.path()), dependencies_repository: &request.state_root.join("MetadataCache"),
-                            git: &git, approval: request.approval.as_deref(), record: &mut execution.record,
-                            state_root: &request.state_root, claimed: &mut execution.claimed,
-                            hardlink: |src,dst| fs::hard_link(src,dst),
-                        }.apply(&FileRule { name:root.into(), from:root.into(), to:root.into(), source:Source::Dependencies, ..Default::default() })?;
-                        Ok(((),warnings,None))
+                            worktree: &request.worktree,
+                            primary: &request.settings.repository_path,
+                            dependencies: Some(stage.path()),
+                            dependencies_repository: &request.state_root.join("MetadataCache"),
+                            git: &git,
+                            approval: request.approval.as_deref(),
+                            record: &mut execution.record,
+                            state_root: &request.state_root,
+                            claimed: &mut execution.claimed,
+                            hardlink: |src, dst| fs::hard_link(src, dst),
+                        }
+                        .apply(&FileRule {
+                            name: root.into(),
+                            from: root.into(),
+                            to: root.into(),
+                            source: Source::Dependencies,
+                            ..Default::default()
+                        })?;
+                        Ok(((), warnings, None))
                     })?;
                 }
                 restored = true;
             }
         }
-        for command in profile.commands.iter().filter(|c| c.enabled && !(restored && c.generates_metadata)) {
+        for command in profile
+            .commands
+            .iter()
+            .filter(|c| c.enabled && !(restored && c.generates_metadata))
+        {
             execution.step(&command.name, command.required, |execution, log| {
                 let directory = if command.working_directory.is_empty() {
                     request.worktree.clone()
@@ -512,10 +584,23 @@ pub fn run(request: PreparationRequest, sender: Sender<PreparationEvent>) -> Pre
                 "HEAD or dependency version changed during preparation; prepare again".into(),
             );
         }
-        if cache_generation && !restored && !execution.record.steps.iter().any(|s| s.status == "Failed" && s.name != "Locate metadata ZIP") {
+        if cache_generation
+            && !restored
+            && !execution
+                .record
+                .steps
+                .iter()
+                .any(|s| s.status == "Failed" && s.name != "Locate metadata ZIP")
+        {
             execution.step("Cache generated metadata", true, |execution, _| {
-                metadata::save_generated(&profile, &request.settings.repository_path, &request.state_root, &request.worktree, &execution.record.head)?;
-                Ok(((),Vec::new(),None))
+                metadata::save_generated(
+                    &profile,
+                    &request.settings.repository_path,
+                    &request.state_root,
+                    &request.worktree,
+                    &execution.record.head,
+                )?;
+                Ok(((), Vec::new(), None))
             })?;
         }
         Ok(())

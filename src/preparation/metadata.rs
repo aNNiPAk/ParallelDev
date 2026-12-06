@@ -43,8 +43,12 @@ fn cache_dir(profile: &PreparationProfile, repo: &Path, state: &Path) -> PrepRes
     let root = state.join("MetadataCache").join(id(&repo.canonicalize()?));
     let profile_id = profile_hash(profile);
     let dir = if profile.metadata_zip == "gitlab" {
-        root.join(hash(format!("{profile_id}:{}", gitlab::namespace(repo)?).as_bytes()))
-    } else {root.join(profile_id)};
+        root.join(hash(
+            format!("{profile_id}:{}", gitlab::namespace(repo)?).as_bytes(),
+        ))
+    } else {
+        root.join(profile_id)
+    };
     fs::create_dir_all(&dir)?;
     Ok(dir.canonicalize()?)
 }

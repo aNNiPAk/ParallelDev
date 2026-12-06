@@ -60,7 +60,11 @@ pub fn run_fixture(executable: &Path, root: &Path, commands: bool) -> PrepResult
     }
     // A full dependency checkout would fail: the unrelated SDK needs a filter
     // unavailable on this machine. Preparing the selected libraries must work.
-    write(&dependencies, ".gitattributes", "unused.sdk filter=missing-sdk\n")?;
+    write(
+        &dependencies,
+        ".gitattributes",
+        "unused.sdk filter=missing-sdk\n",
+    )?;
     write(&dependencies, "unused.sdk", "not part of the profile")?;
     for (tag, content) in [("v1.0.0", "library one"), ("v2.0.0", "library two")] {
         write(&dependencies, "win/libs/Libs-x64/sample.dll", content)?;

@@ -67,7 +67,11 @@ impl PreparationSettings {
             let profile = profile.clone();
             dialog
                 .confirm()
-                .title(if company_dev { "company-dev template preview" } else { "worktree-tools template preview" })
+                .title(if company_dev {
+                    "company-dev template preview"
+                } else {
+                    "worktree-tools template preview"
+                })
                 .description(description.clone())
                 .show_cancel(true)
                 .on_ok(move |_, _, cx| {
@@ -490,7 +494,17 @@ impl CommandEditor {
 impl Render for CommandEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_form()
-            .child(field().child(Checkbox::new("generates-metadata").label("Skip when metadata ZIP was restored").checked(self.original.generates_metadata).on_click(cx.listener(|view, checked, _, cx| { view.original.generates_metadata = *checked; cx.notify(); }))))
+            .child(
+                field().child(
+                    Checkbox::new("generates-metadata")
+                        .label("Skip when metadata ZIP was restored")
+                        .checked(self.original.generates_metadata)
+                        .on_click(cx.listener(|view, checked, _, cx| {
+                            view.original.generates_metadata = *checked;
+                            cx.notify();
+                        })),
+                ),
+            )
             .child(field().label("Name").child(Input::new(&self.name)))
             .child(
                 field()
