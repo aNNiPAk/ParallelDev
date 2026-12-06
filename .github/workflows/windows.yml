@@ -28,6 +28,23 @@ jobs:
           if (-not $fxc) { throw 'FXC was not found in the Windows SDK' }
           "GPUI_FXC_PATH=$fxc" >> $env:GITHUB_ENV
       - run: cargo fmt --all -- --check
+      - name: Install Git 2.24 integration test fixture
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'PortableGit-2.24.0-64-bit.7z.exe'
+          $install = Join-Path $env:GITHUB_WORKSPACE '.tools/git-2.24/portable'
+          Invoke-WebRequest -Uri 'https://github.com/git-for-windows/git/releases/download/v2.24.0.windows.1/PortableGit-2.24.0-64-bit.7z.exe' -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne 'da1480896cf5a18b99b7bcea4b7e7e0fc9c9a1a521fe4c5df03db850381bb5e7') {
+            throw 'Unexpected PortableGit SHA-256'
+          }
+          $sevenZip = Join-Path $env:ProgramFiles '7-Zip/7z.exe'
+          & $sevenZip x $archive "-o$install" -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = & (Join-Path $install 'cmd/git.exe') --version
+          if ($LASTEXITCODE -ne 0 -or $version -cne 'git version 2.24.0.windows.1') {
+            throw "Unexpected Git fixture version: $version"
+          }
+          Write-Host $version
       - run: cargo test --locked --all-targets
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo build --locked --release --target x86_64-pc-windows-msvc
