@@ -19,8 +19,8 @@ The main UI and the internal process host are modes of the same native executabl
 On a Windows machine with the Rust MSVC toolchain and Visual Studio Build Tools/Windows SDK (including the FXC shader compiler):
 
 ```powershell
-cargo test --all-targets
-cargo build --release --target x86_64-pc-windows-msvc
+cargo test --locked --all-targets
+cargo build --locked --release --target x86_64-pc-windows-msvc
 target\x86_64-pc-windows-msvc\release\parallel-dev.exe --self-test
 ```
 
@@ -28,11 +28,14 @@ For the LLVM + local `.xwin` SDK setup, `scripts/build-rust.ps1 -Mode test`, `-M
 
 `--self-test` launches two concurrent isolated sessions and verifies that their root and child processes see different contents through the same `R:\` drive letter.
 
-The release profile enables size optimization, LTO, one codegen unit, symbol stripping, and abort-on-panic. Distribution consists of one native executable:
+The release profile enables size optimization, LTO, one codegen unit, symbol stripping, and abort-on-panic. The desktop app and its internal process host share one native executable. The GitLab cache CLI is an optional companion:
 
 ```text
 artifacts\rust\ParallelDev.exe
+artifacts\rust\parallel-dev-cache.exe
 ```
+
+GitHub Actions runs formatting checks, tests, Clippy, and a Windows x64 release build. Both executables are available together in the workflow run artifacts. Run the isolation self-test separately on a local Windows machine.
 
 ## UI
 

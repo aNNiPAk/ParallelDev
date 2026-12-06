@@ -11,3 +11,12 @@ target/
 .tools/
 .xwin/
 .xwin-cache/
+
+# Local reference material and runtime files.
+/temp/
+/worktree-tools.7z
+*.log
+.env
+.env.*
+!.env.example
+/settings.json
